@@ -122,7 +122,7 @@ Environment variables:
 
 ## License
 
-MIT. See `LICENSE`.
+[MIT with the No Claude condition](LICENSE).
 
 The interface uses [Slint](https://slint.dev) under the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0. This badge is the attribution that license requires:
 

@@ -3,7 +3,7 @@ name = "claude_rpc_tray"
 version = "4.1.1"
 description = "Claude RPC"
 authors = ["inerthel-agi"]
-license = "MIT"
+license-file = "../LICENSE"
 edition = "2021"
 
 [profile.release]
