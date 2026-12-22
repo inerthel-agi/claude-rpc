@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "claude_rpc_tray"
-version = "4.1.1"
+version = "4.1.2"
 dependencies = [
  "i-slint-backend-testing",
  "notify-rust",
