@@ -222,7 +222,8 @@ pub(crate) fn normalize_mode(value: &str) -> String {
 fn clean_label(value: &str) -> Option<String> {
     let cleaned = value
         .chars()
-        .filter(|ch| !ch.is_control())
+        // Line breaks and tabs become spaces, so "Read\nme" stays two words.
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -230,16 +231,22 @@ fn clean_label(value: &str) -> Option<String> {
     if cleaned.is_empty() {
         None
     } else {
-        Some(cleaned.chars().take(32).collect())
+        Some(crate::daemon::take_utf16(&cleaned, 32))
     }
 }
 
 fn clean_url(value: &str) -> Option<String> {
     let value = value.trim();
-    // Discord silently rejects the whole activity over 512 characters.
-    if (value.starts_with("http://") || value.starts_with("https://"))
-        && value.chars().count() <= 512
-    {
+    let host = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))?;
+    // A host is required, and no space or control character may follow the scheme.
+    let has_host = host.starts_with(|ch: char| !matches!(ch, '/' | '?' | '#'));
+    // Discord silently rejects the whole activity over 512 UTF-16 units.
+    let clean = value
+        .chars()
+        .all(|ch| !ch.is_whitespace() && !ch.is_control());
+    if has_host && clean && value.encode_utf16().count() <= 512 {
         Some(value.to_string())
     } else {
         None
@@ -291,6 +298,30 @@ mod tests {
         let url = |len: usize| format!("https://a.test/{}", "x".repeat(len - 15));
         assert_eq!(clean_url(&url(512)).map(|url| url.len()), Some(512));
         assert_eq!(clean_url(&url(513)), None);
+        // 15 units of prefix, then emoji of two units each.
+        assert!(clean_url(&format!("https://a.test/{}", "😀".repeat(248))).is_some());
+        assert_eq!(
+            clean_url(&format!("https://a.test/{}", "😀".repeat(249))),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_urls_without_a_host_or_with_blanks() {
+        assert_eq!(clean_url("https://"), None);
+        assert_eq!(clean_url("https:///path"), None);
+        assert_eq!(clean_url("https://a b.test"), None);
+        assert_eq!(clean_url("https://a.test/\u{7}"), None);
+        assert_eq!(clean_url("http://a.test").as_deref(), Some("http://a.test"));
+    }
+
+    #[test]
+    fn keeps_line_breaks_as_word_breaks_in_labels() {
+        assert_eq!(clean_label("Read\nme").as_deref(), Some("Read me"));
+        assert_eq!(
+            clean_label(&"😀".repeat(20)).map(|label| label.encode_utf16().count()),
+            Some(32)
+        );
     }
 
     #[test]

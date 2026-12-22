@@ -9,10 +9,19 @@ pub(super) struct DesktopModelCandidate {
     pub(super) effort: Option<String>,
 }
 
-// Hold the last model detected for a session so the RPC doesn't fall back to
-// "Auto-detect" when the assistant entry scrolls past the tail-read window
-// (e.g. after large image attachments) or before the first reply lands.
 pub(super) fn resolve_code_model(
+    machine: &mut StateMachine,
+    session: Option<&SessionInfo>,
+) -> Option<String> {
+    resolve_session_model(machine, session).or_else(|| detect_code_model(session))
+}
+
+// The model named by the session log, held per session so the RPC doesn't fall
+// back to "Auto-detect" when the assistant entry scrolls past the tail-read window
+// (e.g. after large image attachments) or before the first reply lands. Only a
+// model read from the log is cached: the settings and lastModelUsage fallbacks
+// must not replace it.
+pub(super) fn resolve_session_model(
     machine: &mut StateMachine,
     session: Option<&SessionInfo>,
 ) -> Option<String> {
@@ -21,7 +30,7 @@ pub(super) fn resolve_code_model(
         machine.cached_code_model = None;
         machine.cached_code_model_session = session_file;
     }
-    if let Some(model) = detect_code_model(session) {
+    if let Some(model) = session.and_then(|session| session.model.clone()) {
         machine.cached_code_model = Some(model.clone());
         return Some(model);
     }
@@ -76,7 +85,7 @@ pub(super) fn read_recent_project_model(cwd: &str) -> Option<String> {
 
 pub(super) fn read_settings_model() -> Option<String> {
     let raw = fs::read_to_string(claude_dir().join("settings.json")).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     value
         .get("model")
         .and_then(Value::as_str)
@@ -160,7 +169,7 @@ pub(super) fn desktop_model_with_session_effort(
 
 pub(super) fn read_settings_effort() -> Option<String> {
     let raw = fs::read_to_string(claude_dir().join("settings.json")).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     effort_label(value.get("effortLevel").and_then(Value::as_str)?)
 }
 
@@ -414,18 +423,27 @@ pub(super) fn extract_model_version(value: &str, family: &str) -> Option<String>
     None
 }
 
+// Whole words only: "workflow" is not "low", and "maximum" is not "max".
 pub(super) fn extract_effort_label(lower: &str) -> Option<String> {
-    if lower.contains("ultracode") {
+    let words = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    let has = |word: &str| words.contains(&word);
+    let extra_high = words
+        .windows(2)
+        .any(|pair| pair[0] == "extra" && pair[1] == "high");
+    if has("ultracode") {
         Some("Ultracode".into())
-    } else if lower.contains("extra high") || lower.contains("xhigh") {
+    } else if extra_high || has("xhigh") {
         Some("Extra high".into())
-    } else if lower.contains("medium") {
+    } else if has("medium") {
         Some("Medium".into())
-    } else if lower.contains("high") {
+    } else if has("high") {
         Some("High".into())
-    } else if lower.contains("low") {
+    } else if has("low") {
         Some("Low".into())
-    } else if lower.contains("max") {
+    } else if has("max") {
         Some("Max".into())
     } else {
         None
@@ -454,7 +472,8 @@ pub(super) fn parse_command_model_text(text: &str) -> Option<String> {
 
 pub(super) fn format_model_name(model_id: &str) -> Option<String> {
     let id = model_id.trim().to_ascii_lowercase();
-    if id.is_empty() || id == "<synthetic>" || id == "synthetic" {
+    // "default" is the Claude Code alias, not a model: the fallbacks decide.
+    if id.is_empty() || id == "<synthetic>" || id == "synthetic" || id == "default" {
         return None;
     }
     let context = if id.contains("1m") || id.contains("1m]") || id.contains("1m context") {
@@ -489,28 +508,64 @@ pub(super) fn format_model_name(model_id: &str) -> Option<String> {
 }
 
 // Version read from the dash segments of a lowercased model id:
-// "claude-opus-4-8" -> "4.8", "claude-opus-5" -> "5", and the "[1m]" suffix or a
-// trailing snapshot date ("claude-opus-5-20260101") are ignored — a version
-// segment is at most two digits.
+// "claude-opus-4-8" -> "4.8", "claude-opus-5.6" -> "5.6", "claude-opus-5" -> "5".
+// The "[1m]" suffix, a snapshot date ("claude-opus-5-20260101") and a Bedrock or
+// Vertex suffix are ignored: a version segment is at most two digits.
 pub(super) fn model_version_from_id(parts: &[&str], family: &str) -> Option<String> {
     let index = parts.iter().position(|part| *part == family)?;
-    let major = leading_digits(parts.get(index + 1)?);
-    if major.is_empty() || major.len() > 2 {
-        return None;
+    version_after_family(parts, index).or_else(|| version_before_family(parts, index))
+}
+
+// "claude-opus-5-6", "claude-opus-5.6", "claude-opus-4-1@20250805", "…-5-6-v1:0"
+fn version_after_family(parts: &[&str], index: usize) -> Option<String> {
+    let major = version_prefix(parts.get(index + 1)?)?;
+    if major.contains('.') {
+        return Some(major);
     }
-    let minor = parts
-        .get(index + 2)
-        .map(|part| leading_digits(part))
-        .unwrap_or_default();
-    if minor.is_empty() || minor.len() > 2 {
-        Some(major)
-    } else {
-        Some(format!("{major}.{minor}"))
+    match parts.get(index + 2).copied().and_then(version_prefix) {
+        Some(minor) if !minor.contains('.') => Some(format!("{major}.{minor}")),
+        _ => Some(major),
     }
 }
 
-pub(super) fn leading_digits(value: &str) -> String {
-    value.chars().take_while(|ch| ch.is_ascii_digit()).collect()
+// Older ids put the version first: "claude-3-5-sonnet-20241022" -> "3.5".
+fn version_before_family(parts: &[&str], index: usize) -> Option<String> {
+    let numbers = parts[..index]
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|part| is_version_number(part))
+        .copied()
+        .collect::<Vec<_>>();
+    match numbers.as_slice() {
+        [minor, major] => Some(format!("{major}.{minor}")),
+        [major] => Some(major.to_string()),
+        _ => None,
+    }
+}
+
+// The "N" or "N.M" that a version token starts with. Digits followed by a letter
+// are not a version ("1m", "v1"), while "6[1m]" and "1@20250805" are.
+fn version_prefix(token: &str) -> Option<String> {
+    let number: String = token
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+        .collect();
+    if token[number.len()..].starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+        return None;
+    }
+    let number = number.trim_end_matches('.');
+    let mut segments = number.split('.');
+    let major = segments.next().filter(|major| is_version_number(major))?;
+    match (segments.next(), segments.next()) {
+        (Some(minor), None) if is_version_number(minor) => Some(format!("{major}.{minor}")),
+        _ => Some(major.to_string()),
+    }
+}
+
+// One or two digits. Minor 0 is real ("claude-sonnet-4-0").
+fn is_version_number(part: &str) -> bool {
+    (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -895,6 +950,7 @@ mod tests {
             effort: Some(effort.into()),
             effort_command_seen,
             recent_cwds: Vec::new(),
+            cwd_stale: false,
         };
         let mut machine = StateMachine::default();
         let mut resolve =
@@ -907,5 +963,83 @@ mod tests {
         resolve("Ultracode", true);
         // A turn at another level ends it.
         assert_eq!(resolve("High", false).as_deref(), Some("High"));
+    }
+
+    #[test]
+    fn formats_model_ids_of_every_shape() {
+        for (id, expected) in [
+            ("claude-opus-5-6", Some("Claude Opus 5.6")),
+            ("claude-opus-5.6", Some("Claude Opus 5.6")),
+            ("claude-sonnet-5-6[1m]", Some("Claude Sonnet 5.6 (1M)")),
+            ("claude-opus-5-1m", Some("Claude Opus 5 (1M)")),
+            ("claude-fable-5-2", Some("Claude Fable 5.2")),
+            ("claude-haiku-5-5", Some("Claude Haiku 5.5")),
+            ("claude-3-5-sonnet-20241022", Some("Claude Sonnet 3.5")),
+            ("claude-3-opus-20240229", Some("Claude Opus 3")),
+            ("claude-opus-4-1-20250805", Some("Claude Opus 4.1")),
+            ("claude-sonnet-4-0", Some("Claude Sonnet 4.0")),
+            ("anthropic.claude-opus-5-6-v1:0", Some("Claude Opus 5.6")),
+            (
+                "anthropic.claude-3-5-sonnet-20241022-v2:0",
+                Some("Claude Sonnet 3.5"),
+            ),
+            ("claude-opus-4-1@20250805", Some("Claude Opus 4.1")),
+            ("claude-opus-5@20260601", Some("Claude Opus 5")),
+            // The Claude Code alias is not a model.
+            ("default", None),
+            ("Default", None),
+        ] {
+            assert_eq!(format_model_name(id).as_deref(), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn effort_label_matches_whole_words_only() {
+        assert_eq!(extract_effort_label("workflow"), None);
+        assert_eq!(extract_effort_label("maximum"), None);
+        assert_eq!(extract_effort_label("highlights"), None);
+        assert_eq!(
+            extract_effort_label("opus 5 max (5x)").as_deref(),
+            Some("Max")
+        );
+        assert_eq!(
+            extract_effort_label("opus 5 extra high").as_deref(),
+            Some("Extra high")
+        );
+        assert_eq!(extract_effort_label("low").as_deref(), Some("Low"));
+    }
+
+    #[test]
+    fn keeps_the_session_model_when_the_log_tail_loses_it() {
+        let session = |model: Option<&str>| SessionInfo {
+            file: std::path::PathBuf::from("session.jsonl"),
+            started_at_ms: None,
+            model: model.map(str::to_string),
+            cwd: None,
+            title: None,
+            branch: None,
+            effort: None,
+            effort_command_seen: false,
+            recent_cwds: Vec::new(),
+            cwd_stale: false,
+        };
+        let mut machine = StateMachine::default();
+        let with_model = session(Some("Claude Opus 5.5"));
+        assert_eq!(
+            resolve_session_model(&mut machine, Some(&with_model)).as_deref(),
+            Some("Claude Opus 5.5")
+        );
+        // The last assistant turn scrolled out: the cached model still wins.
+        assert_eq!(
+            resolve_session_model(&mut machine, Some(&session(None))).as_deref(),
+            Some("Claude Opus 5.5")
+        );
+        // A fallback is never cached, so a new session starts from its own log.
+        let mut fresh = StateMachine::default();
+        assert_eq!(
+            resolve_session_model(&mut fresh, Some(&session(None))),
+            None
+        );
+        assert_eq!(fresh.cached_code_model, None);
     }
 }

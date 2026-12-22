@@ -194,10 +194,25 @@ pub(super) fn render_template(template: &str, result: &DetectionResult) -> Optio
         ("{client}", client.to_string()),
         ("{mode}", result.mode.clone().unwrap_or_default()),
     ];
-    let mut rendered = template.to_string();
-    for (key, value) in vars {
-        rendered = rendered.replace(key, &value);
+    // One pass: a substituted value (a session title, say) is never scanned again.
+    let mut rendered = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rendered.push_str(&rest[..start]);
+        let token = &rest[start..];
+        match vars.iter().find(|(key, _)| token.starts_with(*key)) {
+            Some((key, value)) => {
+                rendered.push_str(value);
+                rest = &token[key.len()..];
+            }
+            // Unknown placeholders stay as written.
+            None => {
+                rendered.push('{');
+                rest = &token[1..];
+            }
+        }
     }
+    rendered.push_str(rest);
     let rendered = sanitize_field(Some(&rendered), 128)?;
     (rendered.chars().count() >= 2).then_some(rendered)
 }
@@ -209,18 +224,26 @@ pub(super) fn format_reset(reset: &str, now: u64) -> Option<String> {
     let minutes = if let Some(at) = parse_iso_ms(reset).filter(|_| reset.contains('T')) {
         at.saturating_sub(now).div_ceil(60_000)
     } else if let Some(rest) = reset.strip_prefix("in ") {
-        let mut minutes = 0;
+        let mut minutes: u64 = 0;
         let mut number = None;
         for word in rest.split_whitespace() {
             match word.parse::<u64>() {
                 Ok(value) => number = Some(value),
                 Err(_) => match (number.take(), word.chars().next()) {
-                    (Some(value), Some('h')) => minutes += value * 60,
-                    (Some(value), Some('m')) => minutes += value,
-                    (Some(value), Some('d')) => minutes += value * 24 * 60,
+                    (Some(value), Some('h')) => {
+                        minutes = minutes.saturating_add(value.saturating_mul(60))
+                    }
+                    (Some(value), Some('m')) => minutes = minutes.saturating_add(value),
+                    (Some(value), Some('d')) => {
+                        minutes = minutes.saturating_add(value.saturating_mul(24 * 60))
+                    }
                     _ => return Some(reset.to_string()),
                 },
             }
+        }
+        // A number without a unit ("in 5") is not a countdown: keep the text.
+        if number.is_some() {
+            return Some(reset.to_string());
         }
         minutes
     } else {
@@ -258,23 +281,35 @@ pub(super) fn hidden_reason(
     {
         return Some("chat");
     }
-    if !config.private_projects.is_empty()
+    // Desktop with a session running and a tab not known to be Chat may be on
+    // that session: its folder decides, as when coding.
+    let maybe_coding = is_coding(result)
+        || result.client == ClientType::Desktop
+            && result.mode.as_deref() != Some("Chat")
+            && result.code_instances > 0;
+    if has_private_filter(&config.private_projects)
         // Several sessions run at once, and Desktop Code sessions keep running
         // on the Chat tab: any recently active private session hides everything.
         && (result
             .recent_project_dirs
             .iter()
             .any(|dir| is_private_project(dir, &config.private_projects))
-            || is_coding(result)
-                && result
-                    .project_dir
-                    .as_deref()
-                    // Do not publish until an enabled privacy filter can be evaluated.
-                    .is_none_or(|dir| is_private_project(dir, &config.private_projects)))
+            || maybe_coding
+                && (result.project_dir_stale
+                    || result
+                        .project_dir
+                        .as_deref()
+                        // Do not publish until an enabled privacy filter can be evaluated.
+                        .is_none_or(|dir| is_private_project(dir, &config.private_projects))))
     {
         return Some("private");
     }
     None
+}
+
+// Blank entries and a lone "/" name no folder, so they must not enable hiding.
+fn has_private_filter(entries: &[String]) -> bool {
+    entries.iter().any(|entry| !path_parts(entry).is_empty())
 }
 
 fn is_coding(result: &DetectionResult) -> bool {
@@ -283,29 +318,34 @@ fn is_coding(result: &DetectionResult) -> bool {
         || result.cli_alongside
 }
 
-// An entry without a slash matches the project folder name; one with a slash
-// matches that path and everything below it. Case-insensitive, accented
-// letters included, as Windows paths are. A worktree session also matches
-// its project.
+// Lowercased path components. Slashes of either kind separate them; a blank
+// value, a lone slash or "." has none.
+fn path_parts(value: &str) -> Vec<String> {
+    value
+        .replace('\\', "/")
+        .to_lowercase()
+        .split('/')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+// An entry is a folder name, a relative fragment ("clients/acme") or a path
+// ("D:\clients"). Its components must run in order inside the session folder,
+// on whole components: "acme" covers "acme/api" but not "acme-tools". Case-
+// insensitive, accented letters included. A worktree session also matches its
+// project.
 pub(super) fn is_private_project(dir: &str, entries: &[String]) -> bool {
-    let normalize = |value: &str| {
-        value
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase()
-    };
-    let dirs = [normalize(dir), normalize(project_root(dir))];
+    let dirs = [path_parts(dir), path_parts(project_root(dir))];
     entries.iter().any(|entry| {
-        let entry = normalize(entry);
-        !entry.is_empty()
-            && dirs.iter().any(|dir| {
-                if entry.contains('/') {
-                    *dir == entry || dir.starts_with(&format!("{entry}/"))
-                } else {
-                    dir.rsplit('/').next() == Some(entry.as_str())
-                }
-            })
+        let wanted = path_parts(entry);
+        !wanted.is_empty() && dirs.iter().any(|parts| has_run(parts, &wanted))
     })
+}
+
+fn has_run(parts: &[String], wanted: &[String]) -> bool {
+    parts.windows(wanted.len()).any(|run| run == wanted)
 }
 
 pub(super) fn model_family(model: Option<&str>) -> Option<&'static str> {
@@ -447,6 +487,8 @@ mod tests {
             format_reset("Sun 4:00 AM", now).as_deref(),
             Some("Sun 4:00 AM")
         );
+        // A number without a unit keeps the text instead of reading "0m".
+        assert_eq!(format_reset("in 5", now).as_deref(), Some("in 5"));
     }
 
     #[test]
@@ -810,6 +852,88 @@ mod tests {
         assert_eq!(
             render_template("[{provider}] [{plan}]", &result).as_deref(),
             Some("[] [Claude Max]")
+        );
+    }
+
+    #[test]
+    fn private_filter_fails_closed_on_an_unknown_coding_folder() {
+        let config = ClaudeConfig {
+            private_projects: vec!["secret".into()],
+            ..ClaudeConfig::default()
+        };
+        let desktop = |mode: Option<&str>, code_instances: usize| DetectionResult {
+            client: ClientType::Desktop,
+            mode: mode.map(str::to_string),
+            code_instances,
+            ..DetectionResult::default()
+        };
+        // Unknown tab or Cowork with a session running in an unknown folder: hidden.
+        assert_eq!(hidden_reason(&desktop(None, 1), &config), Some("private"));
+        assert_eq!(
+            hidden_reason(&desktop(Some("Cowork"), 1), &config),
+            Some("private")
+        );
+        // Plain Chat, or no session running: published as before.
+        assert_eq!(hidden_reason(&desktop(Some("Chat"), 1), &config), None);
+        assert_eq!(hidden_reason(&desktop(None, 0), &config), None);
+        let code = DetectionResult {
+            client: ClientType::Code,
+            ..DetectionResult::default()
+        };
+        assert_eq!(hidden_reason(&code, &config), Some("private"));
+        // A known public folder is published, unless it is only an old session's.
+        for client in [code.clone(), desktop(None, 1)] {
+            let public = DetectionResult {
+                project_dir: Some("D:/work/app".into()),
+                ..client
+            };
+            assert_eq!(hidden_reason(&public, &config), None);
+            let stale = DetectionResult {
+                project_dir_stale: true,
+                ..public
+            };
+            assert_eq!(hidden_reason(&stale, &config), Some("private"));
+            assert_eq!(hidden_reason(&stale, &ClaudeConfig::default()), None);
+        }
+        // Without a usable entry the filter hides nothing.
+        assert_eq!(
+            hidden_reason(&desktop(None, 1), &ClaudeConfig::default()),
+            None
+        );
+        let blank = ClaudeConfig {
+            private_projects: vec!["/".into(), " ".into()],
+            ..ClaudeConfig::default()
+        };
+        assert_eq!(hidden_reason(&code, &blank), None);
+        assert_eq!(hidden_reason(&desktop(None, 1), &blank), None);
+    }
+
+    #[test]
+    fn private_entries_match_whole_components_and_subfolders() {
+        let acme = ["acme".to_string()];
+        assert!(is_private_project(r"D:\work\ACME", &acme));
+        assert!(is_private_project(r"D:\work\acme\api\src", &acme));
+        assert!(!is_private_project(r"D:\work\acme-tools", &acme));
+        let fragment = ["clients/beta".to_string()];
+        assert!(is_private_project(r"D:\x\Clients\Beta\app", &fragment));
+        assert!(!is_private_project(r"D:\x\clients\betamax", &fragment));
+        assert!(is_private_project(r"D:\work\app", &["D:\\".to_string()]));
+        assert!(is_private_project("d:/work/app", &["d:".to_string()]));
+        assert!(!is_private_project(r"E:\work\app", &["D:\\".to_string()]));
+        assert!(!is_private_project(r"D:\work\app", &["/".to_string()]));
+    }
+
+    #[test]
+    fn template_values_are_not_expanded_again() {
+        let result = DetectionResult {
+            client: ClientType::Code,
+            session_title: Some("{project}".into()),
+            project_dir: Some(r"D:\work\claude-rpc".into()),
+            ..DetectionResult::default()
+        };
+        assert_eq!(
+            render_template("{session} / {project} {unknown}", &result).as_deref(),
+            Some("{project} / claude-rpc {unknown}")
         );
     }
 }

@@ -104,7 +104,7 @@ export component Pressable inherits FocusScope {
     out property <bool> focused: root.has-focus && root.enabled;
     callback clicked();
     key-pressed(event) => {
-        if (event.text == " " || event.text == Key.Return) {
+        if (root.enabled && (event.text == " " || event.text == Key.Return)) {
             root.clicked();
             return accept;
         }
@@ -158,13 +158,16 @@ export component Btn inherits Rectangle {
     width: label.preferred-width + 28px;
     border-radius: Theme.orbit && primary ? self.height / 2 : Theme.control-radius;
     border-width: 1px;
-    border-color: press.focused ? Theme.accent : primary ? Theme.accent : ghost ? transparent : Theme.line;
+    // A primary button is filled with the accent, so its focus ring is the text colour.
+    border-color: press.focused ? (primary ? Theme.text : Theme.accent) : primary ? Theme.accent : ghost ? transparent : Theme.line;
     background: primary ? Theme.accent : press.pressed ? Theme.press : press.hovered ? Theme.hover : transparent;
     opacity: !enabled ? 0.42 : primary && press.pressed ? 0.75 : primary && press.hovered ? 0.88 : 1;
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => {
-        root.clicked();
+        if (root.enabled) {
+            root.clicked();
+        }
     }
     animate background, border-color, opacity { duration: Theme.fast; }
     label := Text {
@@ -204,7 +207,9 @@ export component Toggle inherits Rectangle {
     accessible-checkable: true;
     accessible-checked: root.checked;
     accessible-action-default => {
-        press.clicked();
+        if (root.enabled) {
+            press.clicked();
+        }
     }
     animate background { duration: Theme.fast; }
     // The knob stretches while pressed, then slides.
@@ -240,6 +245,8 @@ export component Chip inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in property <bool> toggle: true;
+    // Terminal style: shows [x] / [ ]. Set on a chip that shows a state without toggling it.
+    in property <bool> marked: toggle;
     callback clicked();
     // Bento and Mica fill a checked chip with the accent; Orbit greys it.
     property <bool> filled: checked && (Theme.bento || Theme.mica);
@@ -255,7 +262,9 @@ export component Chip inherits Rectangle {
     accessible-checkable: root.toggle;
     accessible-checked: root.checked;
     accessible-action-default => {
-        press.clicked();
+        if (root.enabled) {
+            press.clicked();
+        }
     }
     animate background, border-color, width { duration: Theme.fast; }
     row := HorizontalLayout {
@@ -263,7 +272,7 @@ export component Chip inherits Rectangle {
         padding-right: 11px;
         spacing: 5px;
         // The terminal style reads "[x] Effort" / "[ ] Effort".
-        if Theme.tui && root.toggle: Text {
+        if Theme.tui && root.marked: Text {
             text: root.checked ? "[x]" : "[ ]";
             color: root.checked ? Theme.accent : Theme.muted;
             font-size: 13.5px;
@@ -356,6 +365,10 @@ export component Field inherits Rectangle {
                 edited => {
                     root.edited();
                 }
+                // Text set from Rust or shortened: keep it from sitting past its end.
+                changed text => {
+                    self.x = min(1px, max(self.x, view.width - 1px - self.preferred-width));
+                }
                 // Keep the caret visible when the text is wider than the field.
                 cursor-position-changed(position) => {
                     if (position.x + self.x < 1px) {
@@ -427,7 +440,8 @@ export component Area inherits Rectangle {
 export component Segmented inherits Rectangle {
     in property <[string]> options;
     in property <length> item-width: 66px;
-    in-out property <int> index;
+    // Set by the owner; a click only reports it through `selected`, so the owner's binding stays.
+    in property <int> index;
     callback selected(int);
     height: 30px;
     width: root.options.length * (root.item-width + 2px) + 4px;
@@ -474,7 +488,6 @@ export component Segmented inherits Rectangle {
 
         press := Pressable {
             clicked => {
-                root.index = i;
                 root.selected(i);
             }
         }

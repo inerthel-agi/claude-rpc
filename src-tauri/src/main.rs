@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -147,6 +147,8 @@ pub(crate) struct Update {
     pub(crate) error: Option<String>,
     /// When a check asked for by the user ended; 0 before the first one.
     pub(crate) checked_ms: u64,
+    /// A user check asked while another check ran: its result is shown too.
+    manual_waiting: bool,
 }
 
 static UPDATE: Mutex<Update> = Mutex::new(Update {
@@ -154,6 +156,7 @@ static UPDATE: Mutex<Update> = Mutex::new(Update {
     checking: false,
     error: None,
     checked_ms: 0,
+    manual_waiting: false,
 });
 
 pub(crate) fn update_state() -> Update {
@@ -170,7 +173,12 @@ fn is_newer(latest: &str, current: &str) -> bool {
             .map(|part| part.parse().unwrap_or(0))
             .collect()
     };
-    parse(latest) > parse(current)
+    // Padded with zeros: "4.1.0" is not newer than "4.1", but a plain Vec compare says so.
+    let (mut latest, mut current) = (parse(latest), parse(current));
+    let len = latest.len().max(current.len());
+    latest.resize(len, 0);
+    current.resize(len, 0);
+    latest > current
 }
 
 fn fetch_latest_version() -> Result<String, String> {
@@ -205,6 +213,8 @@ pub(crate) fn check_update(manual: bool) {
             return;
         };
         if update.checking {
+            // The check at start-up is still running: its result answers this request too.
+            update.manual_waiting |= manual;
             return;
         }
         update.checking = true;
@@ -214,19 +224,24 @@ pub(crate) fn check_update(manual: bool) {
         let Ok(mut update) = UPDATE.lock() else {
             return;
         };
-        update.checking = false;
-        match result {
-            Ok(latest) => {
-                update.error = None;
-                update.latest = Some(latest).filter(|latest| is_newer(latest, VERSION));
-            }
-            Err(error) if manual => update.error = Some(error),
-            Err(_) => return,
-        }
-        if manual {
-            update.checked_ms = now_ms();
-        }
+        let manual = manual || std::mem::take(&mut update.manual_waiting);
+        apply_check(&mut update, result, manual);
     });
+}
+
+fn apply_check(update: &mut Update, result: Result<String, String>, manual: bool) {
+    update.checking = false;
+    match result {
+        Ok(latest) => {
+            update.error = None;
+            update.latest = Some(latest).filter(|latest| is_newer(latest, VERSION));
+        }
+        Err(error) if manual => update.error = Some(error),
+        Err(_) => return,
+    }
+    if manual {
+        update.checked_ms = now_ms();
+    }
 }
 
 // ---------- Actions ----------
@@ -343,28 +358,73 @@ fn run_value_points_here() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    reg(&["query", STARTUP_REG_KEY, "/v", STARTUP_REG_VALUE])
-        .map(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .to_lowercase()
-                    .contains(&exe.to_string_lossy().to_lowercase())
-        })
-        .unwrap_or(false)
+    read_run_value().is_some_and(|stored| run_command_is(&stored, &exe.to_string_lossy()))
 }
 
-// Any "Claude RPC" Run value, whatever path it points to.
-fn startup_value_exists() -> bool {
-    reg(&["query", STARTUP_REG_KEY, "/v", STARTUP_REG_VALUE])
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+/// Whether a Run value starts `exe`: the quoted path this app writes, or the
+/// bare path, optionally followed by arguments. Case-insensitive, not a substring.
+fn run_command_is(stored: &str, exe: &str) -> bool {
+    let stored = stored.trim().to_lowercase();
+    let exe = exe.to_lowercase();
+    let paths = [format!("\"{exe}\""), exe];
+    paths.iter().any(|path| {
+        stored
+            .strip_prefix(path.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
 }
+
+/// The "Claude RPC" Run value as Windows stores it, whatever path it points to.
+/// Read through the registry API: reg.exe prints paths in the OEM code page,
+/// which does not match a UTF-8 path with accented letters.
+fn read_run_value() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let mut bytes = (buffer.len() * size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                w!("Claude RPC"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&raw mut bytes),
+            )
+        };
+        if status == ERROR_MORE_DATA && buffer.len() < 32_768 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let units = (bytes as usize / size_of::<u16>()).min(buffer.len());
+        return Some(
+            String::from_utf16_lossy(&buffer[..units])
+                .trim_end_matches('\0')
+                .to_string(),
+        );
+    }
+}
+
+fn startup_value_exists() -> bool {
+    read_run_value().is_some()
+}
+
+/// Serialises the Run value's reads and writes: the repair at start-up and the
+/// settings toggle run on their own threads.
+static STARTUP_LOCK: Mutex<()> = Mutex::new(());
 
 // The installed copy takes over a "Start with Windows" entry left pointing at
 // another copy, such as an old portable build: else every login starts that
 // older version, with the bugs it still has. An entry the user disabled in
 // Task Manager stays disabled (StartupApproved untouched).
 fn repair_start_on_windows() {
+    let _guard = STARTUP_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     if is_installed_copy() && startup_value_exists() && !run_value_points_here() {
         let _ = write_run_value();
     }
@@ -499,8 +559,11 @@ fn spawn_status_watcher() {
     std::thread::spawn(|| {
         let mut alerts = alerts::AlertState::default();
         let mut last_tooltip = String::new();
-        for tick in 0u64.. {
-            if tick % 15 == 0 {
+        let mut tick = 0u64;
+        loop {
+            let current = tick;
+            tick = tick.wrapping_add(1);
+            if current.is_multiple_of(15) {
                 DESKTOP_INSTALLED.store(launch::find_desktop().is_some(), Ordering::Relaxed);
                 CODE_INSTALLED.store(launch::find_code().is_some(), Ordering::Relaxed);
             }
@@ -535,6 +598,8 @@ thread_local! {
     /// Lives on the event-loop thread; other threads reach it through
     /// `slint::invoke_from_event_loop`.
     static SETTINGS: RefCell<Option<SettingsUi>> = const { RefCell::new(None) };
+    /// Set by a close that drops the window on its next turn; a reopen clears it.
+    static CLOSING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Colours, motion and fonts for a newly created window.
@@ -967,6 +1032,7 @@ fn report(result: Result<(), String>) {
 /// Reads the registry on another thread (reg.exe takes a moment), then shows the result.
 fn refresh_startup(toggle: bool) {
     std::thread::spawn(move || {
+        let _guard = STARTUP_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let result = if toggle {
             set_start_on_windows(!is_start_on_windows_enabled())
         } else {
@@ -985,10 +1051,16 @@ fn refresh_startup(toggle: bool) {
 }
 
 pub(crate) fn open_settings() {
+    use slint::winit_030::WinitWindowAccessor;
+    // Cancels a close still waiting for its timer (see close_settings).
+    CLOSING.set(false);
     let open = SETTINGS.with(|slot| slot.borrow().as_ref().map(|ui| ui.window.clone_strong()));
     if let Some(window) = open {
-        // Showing it again is what brings an already open window to the front.
-        let _ = window.hide();
+        // A minimized window stays minimized under show(): restore it first.
+        window.window().with_winit_window(|frame| {
+            frame.set_minimized(false);
+            frame.focus_window();
+        });
         let _ = window.show();
         return;
     }
@@ -1152,8 +1224,13 @@ pub(crate) fn open_settings() {
 
 fn close_settings() {
     with_settings(SettingsUi::save_now);
+    CLOSING.set(true);
     // Dropped from a fresh event-loop turn: this runs inside one of the window's own callbacks.
     slint::Timer::single_shot(Duration::ZERO, || {
+        // Reopened before this turn: open_settings cleared the flag, keep the window.
+        if !CLOSING.replace(false) {
+            return;
+        }
         if let Some(ui) = SETTINGS.with(|slot| slot.borrow_mut().take()) {
             let _ = ui.window.hide();
         }
@@ -1179,6 +1256,16 @@ fn acquire_instance_lock(path: &Path) -> std::io::Result<Option<fs::File>> {
     }
 }
 
+/// Explorer may not be ready at sign-in: tries again with a capped backoff.
+/// The TaskbarCreated handler re-adds the icon once Explorer starts.
+fn add_icon_retry(icon: Arc<(Vec<u8>, u32, u32)>, delay: Duration) {
+    slint::Timer::single_shot(delay, move || {
+        if panel::add_icon(&icon.0, icon.1, icon.2, "Claude RPC").is_err() {
+            add_icon_retry(icon, (delay * 2).min(Duration::from_secs(30)));
+        }
+    });
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A second launch (Start menu, double-click, autostart) asks the running
     // app for its settings window, so only one daemon ever drives Discord.
@@ -1196,8 +1283,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     start_daemon_inner(&DAEMON);
     panel::select_backend()?;
-    let icon = panel::tray_rgba().ok_or("the tray picture could not be decoded")?;
-    panel::add_icon(&icon.0, icon.1, icon.2, "Claude RPC")?;
+    let icon = Arc::new(panel::tray_rgba().ok_or("the tray picture could not be decoded")?);
+    if panel::add_icon(&icon.0, icon.1, icon.2, "Claude RPC").is_err() {
+        add_icon_retry(icon, Duration::from_secs(1));
+    }
     check_update(false);
     spawn_status_watcher();
     std::thread::spawn(repair_start_on_windows);
@@ -1281,6 +1370,27 @@ mod tests {
         assert!(is_newer("4.10.0", "4.9.9"));
         assert!(!is_newer("4.1.0", "4.1.0"));
         assert!(!is_newer("4.0.5", "4.1.0"));
+        // Different lengths: trailing zeros are the same version.
+        assert!(!is_newer("4.1.0", "4.1"));
+        assert!(!is_newer("4.1", "4.1.0"));
+        assert!(is_newer("4.1.0.1", "4.1"));
+    }
+
+    #[test]
+    fn run_value_must_name_this_executable() {
+        let exe = r"C:\Users\Zoë\AppData\Local\Claude RPC\claude-rpc.exe";
+        // What the app writes, and what earlier versions wrote for the same path.
+        assert!(run_command_is(&format!("\"{exe}\""), exe));
+        assert!(run_command_is(exe, exe));
+        assert!(run_command_is(
+            &format!("\"{}\" --settings", exe.to_uppercase()),
+            exe
+        ));
+        // Another copy, or this path only as a part of a longer one: not this one.
+        assert!(!run_command_is(r#""C:\old\claude-rpc.exe""#, exe));
+        assert!(!run_command_is(&format!("\"{exe}.old\""), exe));
+        assert!(!run_command_is(&format!("\"{exe}\"x"), exe));
+        assert!(!run_command_is(&format!("\"D:\\x\\{exe}\""), exe));
     }
 
     /// Two form fields wired to each other's setting would save the wrong option.

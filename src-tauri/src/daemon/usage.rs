@@ -3,11 +3,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    mpsc::{self, Receiver, TryRecvError},
+    Mutex, MutexGuard,
+};
 
 use super::{
-    app_dir, claude_dir, diag, modified_ms, normalize_ui_label, now_ms, record_limit_buckets,
-    record_oauth_outcome, truncate, write_status, StateMachine,
+    app_dir, claude_dir, diag, modified_ms, normalize_ui_label, now_ms, parse_iso_ms,
+    record_limit_buckets, record_oauth_outcome, truncate, write_credentials, write_status,
+    StateMachine,
 };
 use crate::config::ClaudeConfig;
 
@@ -293,7 +297,7 @@ pub(crate) fn current_limits(
     if !oauth_limits.is_empty() {
         machine.cached_limits = merge_limit_entries(&machine.cached_limits, &oauth_limits, now);
     }
-    // Desktop is merged last: it is read every scan, so it is the freshest value.
+    // Desktop limits carry the time of their scan: the newest observation wins.
     if !detected_limits.is_empty() {
         machine.cached_limits = merge_limit_entries(&machine.cached_limits, detected_limits, now);
     }
@@ -341,30 +345,43 @@ pub(crate) fn record_usage_history(
         machine.history_loaded = true;
         machine.history_5h = fs::read_to_string(&path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<[u64; 2]>>(&raw).ok())
+            .and_then(|raw| {
+                serde_json::from_str::<Vec<[u64; 2]>>(raw.trim_start_matches('\u{feff}')).ok()
+            })
             .unwrap_or_default();
     }
     let Some(entry) = limits.iter().find(|entry| entry.label == "5h") else {
         return;
     };
+    if push_history_sample(
+        &mut machine.history_5h,
+        entry.updated_at_ms,
+        entry.used_percent,
+        now,
+    ) {
+        write_status(&path, &json!(machine.history_5h));
+    }
+}
+
+// Dated by when the value was observed, not by `now`: a bucket that was not
+// refreshed since the last sample adds no point (a flat line).
+fn push_history_sample(
+    history: &mut Vec<[u64; 2]>,
+    observed_at: u64,
+    percent: u8,
+    now: u64,
+) -> bool {
     // After the clock was set back, samples dated in the future would block
     // new ones until the clock caught up: drop them.
-    machine.history_5h.retain(|sample| sample[0] <= now);
-    let last = machine
-        .history_5h
-        .last()
-        .map(|sample| sample[0])
-        .unwrap_or(0);
-    if now.saturating_sub(last) < HISTORY_SAMPLE_MS {
-        return;
+    history.retain(|sample| sample[0] <= now);
+    let observed_at = observed_at.min(now);
+    let last = history.last().map(|sample| sample[0]).unwrap_or(0);
+    if observed_at.saturating_sub(last) < HISTORY_SAMPLE_MS {
+        return false;
     }
-    machine
-        .history_5h
-        .push([now, u64::from(entry.used_percent)]);
-    machine
-        .history_5h
-        .retain(|sample| now.saturating_sub(sample[0]) <= HISTORY_WINDOW_MS);
-    write_status(&path, &json!(machine.history_5h));
+    history.push([observed_at, u64::from(percent)]);
+    history.retain(|sample| now.saturating_sub(sample[0]) <= HISTORY_WINDOW_MS);
+    true
 }
 
 // Drop buckets not refreshed within LIMITS_DISPLAY_TTL_MS so an individual stale
@@ -399,8 +416,12 @@ pub(crate) fn maybe_fetch_oauth_limits(machine: &mut StateMachine, now: u64) -> 
                 machine.oauth_backoff_until_ms = now + backoff_after(error);
                 // Block on the credentials the request used: a /login during
                 // the request leaves a newer file, which must not count as refused.
+                // Our own renewal write is the exception: block on the file it left.
                 if is_refused_renewal(error) {
-                    machine.oauth_refused_mtime = Some(machine.oauth_attempt_mtime);
+                    machine.oauth_refused_mtime = Some(match error {
+                        OAuthFetchError::RenewedButRejected(mtime) => *mtime,
+                        _ => machine.oauth_attempt_mtime,
+                    });
                 }
             }
             record_oauth_outcome(
@@ -506,6 +527,9 @@ pub(crate) enum OAuthFetchError {
     NoToken(TokenError, RenewError),
     // Set when the renewal after a 401 failed.
     Unauthorized(Option<RenewError>),
+    // A token renewed by this very poll was refused as well: the mtime of the
+    // credentials right after that renewal's write.
+    RenewedButRejected(Option<u64>),
     Network,
     RateLimited,
     Parse,
@@ -514,6 +538,7 @@ pub(crate) enum OAuthFetchError {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TokenError {
     NoFile,
+    Unreadable,
     BadJson,
     NoEntry,
     NoAccessToken,
@@ -577,6 +602,7 @@ impl std::fmt::Display for OAuthFetchError {
             Self::NoToken(token, renew) => write!(f, "NoToken ({token}; {renew})"),
             Self::Unauthorized(None) => write!(f, "Unauthorized"),
             Self::Unauthorized(Some(renew)) => write!(f, "Unauthorized ({renew})"),
+            Self::RenewedButRejected(_) => write!(f, "Unauthorized (renewed token refused)"),
             other => write!(f, "{other:?}"),
         }
     }
@@ -586,6 +612,7 @@ impl std::fmt::Display for TokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NoFile => "no credentials file",
+            Self::Unreadable => "credentials file not readable",
             Self::BadJson => "credentials not valid JSON",
             Self::NoEntry => "no claudeAiOauth entry",
             Self::NoAccessToken => "no accessToken",
@@ -614,25 +641,49 @@ impl std::fmt::Display for RenewError {
     }
 }
 
+// Why the renewal failed, whether the stored token was unusable or refused.
+fn renewal_error(error: &OAuthFetchError) -> Option<RenewError> {
+    match error {
+        OAuthFetchError::NoToken(_, renew) | OAuthFetchError::Unauthorized(Some(renew)) => {
+            Some(*renew)
+        }
+        _ => None,
+    }
+}
+
 // How long to wait before the next usage request after a failure.
 fn backoff_after(error: &OAuthFetchError) -> u64 {
+    // Local file trouble (locked, mid-write): retried at the poll interval,
+    // without sending a refresh token again.
+    if let Some(
+        RenewError::WriteFailed | RenewError::Read(TokenError::BadJson | TokenError::Unreadable),
+    ) = renewal_error(error)
+    {
+        return 0;
+    }
     match error {
         OAuthFetchError::RateLimited => OAUTH_USAGE_BACKOFF_MS,
-        OAuthFetchError::NoToken(..) | OAuthFetchError::Unauthorized(_) => {
-            OAUTH_SIGNED_OUT_BACKOFF_MS
-        }
+        OAuthFetchError::NoToken(..)
+        | OAuthFetchError::Unauthorized(_)
+        | OAuthFetchError::RenewedButRejected(_) => OAUTH_SIGNED_OUT_BACKOFF_MS,
         OAuthFetchError::Network | OAuthFetchError::Parse => 0,
     }
 }
 
-// The token endpoint rejected the stored refresh token itself: sending it again
-// cannot succeed until Claude Code signs in and rewrites the credentials.
+// Sending the same request again cannot succeed until Claude Code signs in and
+// rewrites the credentials: the token endpoint refused the stored refresh token,
+// there is no usable refresh token or credentials file, or a renewed token was
+// refused as well.
 fn is_refused_renewal(error: &OAuthFetchError) -> bool {
-    matches!(
-        error,
-        OAuthFetchError::NoToken(_, RenewError::Status(400 | 401, _))
-            | OAuthFetchError::Unauthorized(Some(RenewError::Status(400 | 401, _)))
-    )
+    matches!(error, OAuthFetchError::RenewedButRejected(_))
+        || matches!(
+            renewal_error(error),
+            Some(
+                RenewError::Status(400 | 401, _)
+                    | RenewError::NoRefreshToken
+                    | RenewError::Read(TokenError::NoFile | TokenError::NoEntry)
+            )
+        )
 }
 
 // A missing file seen at both times counts as unchanged.
@@ -674,26 +725,42 @@ fn credentials_modified_ms() -> Option<u64> {
     modified_ms(&claude_dir().join(".credentials.json"))
 }
 
+// At most one renewal per poll. A token refused after a renewal is not renewed
+// again: the refresh token rotates on each renewal, so that would spin forever.
 pub(crate) fn fetch_oauth_usage() -> Result<OAuthUsage, OAuthFetchError> {
-    let token = read_oauth_access_token().or_else(|token| {
-        refresh_oauth_token().map_err(|renew| OAuthFetchError::NoToken(token, renew))
-    })?;
+    // `renewed`: the credentials mtime right after this poll's own renewal write.
+    let (token, renewed) = match read_oauth_access_token() {
+        Ok(token) => (token, None),
+        Err(stored) => {
+            let token =
+                refresh_oauth_token().map_err(|renew| OAuthFetchError::NoToken(stored, renew))?;
+            (token, Some(credentials_modified_ms()))
+        }
+    };
     let body = match request_oauth_usage(&token) {
         // Rejected before its stored expiry (revoked, or rotated by another
         // Claude Code): renew it once and retry, else the 5-hour bucket stays
         // gone until Claude Code is used again.
-        Err(OAuthFetchError::Unauthorized(_)) => {
+        Err(OAuthFetchError::Unauthorized(_)) if renewed.is_none() => {
             let token = refresh_oauth_token()
                 .map_err(|renew| OAuthFetchError::Unauthorized(Some(renew)))?;
-            request_oauth_usage(&token)?
+            let mtime = credentials_modified_ms();
+            request_oauth_usage(&token).map_err(|error| rejected_after_renewal(error, mtime))?
         }
-        other => other?,
+        other => other.map_err(|error| rejected_after_renewal(error, renewed.flatten()))?,
     };
     let value: Value = serde_json::from_str(&body).map_err(|_| OAuthFetchError::Parse)?;
     Ok(OAuthUsage {
         limits: parse_oauth_usage_response(&value),
         credits: parse_extra_usage(&value),
     })
+}
+
+fn rejected_after_renewal(error: OAuthFetchError, renewed_mtime: Option<u64>) -> OAuthFetchError {
+    match error {
+        OAuthFetchError::Unauthorized(_) => OAuthFetchError::RenewedButRejected(renewed_mtime),
+        other => other,
+    }
 }
 
 fn request_oauth_usage(token: &str) -> Result<String, OAuthFetchError> {
@@ -712,7 +779,10 @@ fn request_oauth_usage(token: &str) -> Result<String, OAuthFetchError> {
 }
 
 fn read_credentials(path: &std::path::Path) -> Result<Value, TokenError> {
-    let raw = fs::read_to_string(path).map_err(|_| TokenError::NoFile)?;
+    let raw = fs::read_to_string(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => TokenError::NoFile,
+        _ => TokenError::Unreadable,
+    })?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| TokenError::BadJson)
 }
 
@@ -730,11 +800,22 @@ fn classify_credentials(credentials: &Value, now: u64) -> Result<&str, TokenErro
     let token = oauth
         .get("accessToken")
         .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
         .ok_or(TokenError::NoAccessToken)?;
     match oauth.get("expiresAt").and_then(Value::as_u64) {
         Some(expires_at) if expires_at < now => Err(TokenError::Expired),
         _ => Ok(token),
     }
+}
+
+// A renewal whose write failed, with the refresh token it spent. The next poll
+// saves this response instead of sending that dead token again.
+static UNSAVED_RENEWAL: Mutex<Option<(String, Value)>> = Mutex::new(None);
+
+fn unsaved_renewal() -> MutexGuard<'static, Option<(String, Value)>> {
+    UNSAVED_RENEWAL
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
 }
 
 // Claude Code's own OAuth client and token endpoint: the token belongs to it.
@@ -747,16 +828,28 @@ const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 // stops working, so Claude Code must get the new one.
 fn refresh_oauth_token() -> Result<String, RenewError> {
     let path = claude_dir().join(".credentials.json");
-    let read = || read_credentials(&path).map_err(RenewError::Read);
-    let oauth = read()?
+    let oauth = read_credentials(&path)
+        .map_err(RenewError::Read)?
         .get("claudeAiOauth")
         .cloned()
         .ok_or(RenewError::Read(TokenError::NoEntry))?;
     let refresh_token = oauth
         .get("refreshToken")
         .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
         .ok_or(RenewError::NoRefreshToken)?
         .to_string();
+    let unsaved = unsaved_renewal()
+        .take()
+        .filter(|(spent, _)| *spent == refresh_token);
+    let response = match unsaved {
+        Some((_, response)) => response,
+        None => request_renewal(&oauth, &refresh_token)?,
+    };
+    save_renewal(&path, response, refresh_token)
+}
+
+fn request_renewal(oauth: &Value, refresh_token: &str) -> Result<Value, RenewError> {
     let mut body = json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
@@ -768,30 +861,49 @@ fn refresh_oauth_token() -> Result<String, RenewError> {
             body["scope"] = scope.join(" ").into();
         }
     }
-    let response: Value = match ureq::post(OAUTH_TOKEN_URL)
+    match ureq::post(OAUTH_TOKEN_URL)
         .timeout(std::time::Duration::from_secs(10))
         .set("User-Agent", "claude-rpc")
         .send_json(body)
     {
-        Ok(resp) => resp.into_json().map_err(|_| RenewError::BadResponse)?,
+        Ok(resp) => resp.into_json().map_err(|_| RenewError::BadResponse),
         Err(ureq::Error::Status(code, response)) => {
             let body: Option<Value> = response.into_json().ok();
             let error = body.as_ref().and_then(|body| body.get("error"));
-            return Err(RenewError::Status(
+            Err(RenewError::Status(
                 code,
                 oauth_error_code(error.and_then(Value::as_str)),
-            ));
+            ))
         }
-        Err(_) => return Err(RenewError::Transport),
-    };
-    // Re-read right before writing: Claude Code may have renewed it meanwhile.
-    let mut credentials = read()?;
-    let token = apply_refreshed_token(&mut credentials, &response, &refresh_token, now_ms())?;
-    if write_status(&path, &credentials) {
-        Ok(token)
-    } else {
-        Err(RenewError::WriteFailed)
+        Err(_) => Err(RenewError::Transport),
     }
+}
+
+const RENEWAL_WRITE_ATTEMPTS: u32 = 10;
+
+// `spent` stopped working when the endpoint answered: losing `response` would sign
+// the user out of Claude Code. Windows refuses the write while another process
+// holds the file, so retry, reading it again each time (Claude Code may have
+// signed in meanwhile), then keep the response for the next poll.
+fn save_renewal(
+    path: &std::path::Path,
+    response: Value,
+    spent: String,
+) -> Result<String, RenewError> {
+    for attempt in 0..RENEWAL_WRITE_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let Ok(mut credentials) = read_credentials(path) else {
+            continue;
+        };
+        let token = apply_refreshed_token(&mut credentials, &response, &spent, now_ms())?;
+        if write_credentials(path, &credentials) {
+            return Ok(token);
+        }
+    }
+    *unsaved_renewal() = Some((spent, response));
+    Err(RenewError::WriteFailed)
 }
 
 // Stores a refresh response in the credentials, keeping every other field.
@@ -805,6 +917,7 @@ fn apply_refreshed_token(
     let access_token = response
         .get("access_token")
         .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
         .ok_or(RenewError::BadResponse)?;
     let expires_in = response
         .get("expires_in")
@@ -820,10 +933,14 @@ fn apply_refreshed_token(
     let refresh_token = response
         .get("refresh_token")
         .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
         .unwrap_or(used_refresh_token);
     oauth.insert("accessToken".into(), access_token.into());
     oauth.insert("refreshToken".into(), refresh_token.into());
-    oauth.insert("expiresAt".into(), (now + expires_in * 1_000).into());
+    oauth.insert(
+        "expiresAt".into(),
+        now.saturating_add(expires_in.saturating_mul(1_000)).into(),
+    );
     Ok(access_token.to_string())
 }
 
@@ -937,8 +1054,23 @@ pub(crate) fn merge_limit_entries(
 ) -> Vec<UsageLimitEntry> {
     let mut merged = normalize_limit_entries(cached.to_vec());
     for mut entry in normalize_limit_entries(detected.to_vec()) {
-        entry.updated_at_ms = now;
+        if entry.updated_at_ms == 0 {
+            entry.updated_at_ms = now;
+        }
         if let Some(existing) = merged.iter_mut().find(|item| item.label == entry.label) {
+            // The newer observation wins: a stale cached Desktop value must not
+            // replace a fresher OAuth one. A stamp ahead of `now` (clock set back)
+            // proves nothing.
+            if existing.updated_at_ms > entry.updated_at_ms && existing.updated_at_ms <= now {
+                continue;
+            }
+            // Desktop shows a relative reset or none: keep the exact OAuth date
+            // until it passes.
+            if iso_reset_ms(entry.reset.as_deref()).is_none()
+                && iso_reset_ms(existing.reset.as_deref()).is_some_and(|at| at > now)
+            {
+                entry.reset = existing.reset.clone();
+            }
             *existing = entry;
         } else {
             merged.push(entry);
@@ -946,6 +1078,13 @@ pub(crate) fn merge_limit_entries(
     }
     sort_limit_entries(&mut merged);
     merged
+}
+
+// Same test as the diagnostics: an ISO reset comes from OAuth, Desktop shows text.
+fn iso_reset_ms(reset: Option<&str>) -> Option<u64> {
+    reset
+        .filter(|reset| reset.contains('T'))
+        .and_then(parse_iso_ms)
 }
 
 pub(crate) fn normalize_limit_entries(entries: Vec<UsageLimitEntry>) -> Vec<UsageLimitEntry> {
@@ -1179,6 +1318,35 @@ mod tests {
     }
 
     #[test]
+    fn blocks_a_renewed_token_refused_on_the_file_it_wrote() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Err(OAuthFetchError::RenewedButRejected(Some(7))))
+            .unwrap();
+        // The renewal wrote the file (mtime 7) after the request started at mtime 5:
+        // the block is on mtime 7, so our own write does not lift it.
+        let mut machine = StateMachine {
+            oauth_inflight: Some(receiver),
+            oauth_attempt_mtime: Some(5),
+            ..StateMachine::default()
+        };
+        assert!(maybe_fetch_oauth_limits(&mut machine, 1_000).is_none());
+        assert_eq!(machine.oauth_refused_mtime, Some(Some(7)));
+        assert!(sign_in_still_refused(&mut machine, 10_000, || Some(7)));
+        assert!(!sign_in_still_refused(&mut machine, 20_000, || Some(8)));
+
+        // Only a 401 on the renewed token is a rejection after renewal.
+        assert_eq!(
+            rejected_after_renewal(OAuthFetchError::Unauthorized(None), Some(7)),
+            OAuthFetchError::RenewedButRejected(Some(7))
+        );
+        assert_eq!(
+            rejected_after_renewal(OAuthFetchError::Network, Some(7)),
+            OAuthFetchError::Network
+        );
+    }
+
+    #[test]
     fn a_new_sign_in_lifts_the_block_at_once() {
         let unused = || -> Option<u64> { panic!("credentials checked too often") };
         let mut machine = StateMachine::default();
@@ -1205,8 +1373,12 @@ mod tests {
         for refused in [
             no_token(status(400)),
             no_token(status(401)),
+            no_token(RenewError::NoRefreshToken),
+            no_token(RenewError::Read(TokenError::NoFile)),
             unauthorized(status(400)),
             unauthorized(status(401)),
+            unauthorized(RenewError::NoRefreshToken),
+            OAuthFetchError::RenewedButRejected(Some(7)),
         ] {
             assert!(is_refused_renewal(&refused), "{refused:?}");
         }
@@ -1215,7 +1387,12 @@ mod tests {
             no_token(status(500)),
             no_token(RenewError::Transport),
             no_token(RenewError::BadResponse),
-            no_token(RenewError::NoRefreshToken),
+            // Possibly locked or mid-write: not a reason to wait for a sign-in.
+            no_token(RenewError::Read(TokenError::BadJson)),
+            no_token(RenewError::Read(TokenError::Unreadable)),
+            no_token(RenewError::WriteFailed),
+            unauthorized(RenewError::WriteFailed),
+            unauthorized(RenewError::Read(TokenError::Unreadable)),
             unauthorized(status(500)),
             OAuthFetchError::Unauthorized(None),
             OAuthFetchError::RateLimited,
@@ -1329,6 +1506,151 @@ mod tests {
             classify_credentials(&creds(json!({"accessToken": "a"})), now),
             Ok("a")
         );
+        assert_eq!(
+            classify_credentials(&creds(json!({"accessToken": ""})), now),
+            Err(TokenError::NoAccessToken)
+        );
+    }
+
+    #[test]
+    fn refuses_empty_or_overflowing_token_responses() {
+        let mut credentials = json!({"claudeAiOauth": {"accessToken": "old", "refreshToken": "r"}});
+        // An empty access token is no token: the stored one is left alone.
+        let empty = json!({"access_token": "", "expires_in": 3600});
+        assert_eq!(
+            apply_refreshed_token(&mut credentials, &empty, "r", 1_000),
+            Err(RenewError::BadResponse)
+        );
+        // An empty rotated refresh token keeps the one that was used.
+        let response = json!({"access_token": "new", "refresh_token": "", "expires_in": 3600});
+        assert_eq!(
+            apply_refreshed_token(&mut credentials, &response, "r", 1_000),
+            Ok("new".into())
+        );
+        assert_eq!(credentials["claudeAiOauth"]["refreshToken"], "r");
+        // A huge expires_in saturates instead of overflowing.
+        let huge = json!({"access_token": "new", "expires_in": u64::MAX});
+        apply_refreshed_token(&mut credentials, &huge, "r", 1_000).unwrap();
+        assert_eq!(
+            credentials["claudeAiOauth"]["expiresAt"].as_u64(),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn samples_history_only_for_a_refreshed_bucket() {
+        let mut history = vec![[10 * 60_000, 5]];
+        // Not refreshed since the last sample: no flat point.
+        assert!(!push_history_sample(
+            &mut history,
+            10 * 60_000,
+            5,
+            14 * 60_000
+        ));
+        assert_eq!(history, vec![[10 * 60_000, 5]]);
+        // Refreshed 5 minutes later: a point dated by its observation, not `now`.
+        assert!(push_history_sample(
+            &mut history,
+            15 * 60_000,
+            9,
+            16 * 60_000
+        ));
+        assert_eq!(history.last(), Some(&[15 * 60_000, 9]));
+        // A stamp ahead of the clock is dated `now`.
+        assert!(push_history_sample(
+            &mut history,
+            99 * 60_000,
+            9,
+            30 * 60_000
+        ));
+        assert_eq!(history.last(), Some(&[30 * 60_000, 9]));
+    }
+
+    #[test]
+    fn keeps_the_newer_observation_and_the_oauth_reset() {
+        let entry = |label: &str, percent, reset: Option<&str>, updated_at_ms| UsageLimitEntry {
+            label: label.into(),
+            used_percent: percent,
+            reset: reset.map(String::from),
+            updated_at_ms,
+        };
+        let iso = "2026-09-25T20:19:59+00:00";
+        let cached = [entry("5h", 30, Some(iso), 5_000)];
+
+        // A Desktop value with a relative reset keeps the OAuth date, and is fresher.
+        let merged = merge_limit_entries(&cached, &[entry("5h", 31, Some("in 4 hr"), 0)], 6_000);
+        assert_eq!(
+            (merged[0].used_percent, merged[0].reset.as_deref()),
+            (31, Some(iso))
+        );
+        // A Desktop value with no reset keeps it too.
+        let merged = merge_limit_entries(&cached, &[entry("5h", 31, None, 0)], 6_000);
+        assert_eq!(merged[0].reset.as_deref(), Some(iso));
+
+        // A stale cached Desktop value (scanned before the OAuth one) loses.
+        let merged = merge_limit_entries(
+            &[entry("5h", 40, Some(iso), 9_000)],
+            &[entry("5h", 20, None, 4_000)],
+            9_500,
+        );
+        assert_eq!(merged[0].used_percent, 40);
+        assert_eq!(merged[0].updated_at_ms, 9_000);
+
+        // Clock set back: a stamp from the future does not block new values.
+        let merged = merge_limit_entries(
+            &[entry("5h", 40, Some(iso), 9_000)],
+            &[entry("5h", 20, None, 4_000)],
+            4_500,
+        );
+        assert_eq!(merged[0].used_percent, 20);
+
+        // The window has reset: the past OAuth date gives way to Desktop's text.
+        let after = parse_iso_ms(iso).unwrap() + 60_000;
+        let merged = merge_limit_entries(&cached, &[entry("5h", 2, Some("in 4 hr"), 0)], after);
+        assert_eq!(merged[0].reset.as_deref(), Some("in 4 hr"));
+    }
+
+    #[test]
+    fn an_unsaved_renewal_is_kept_for_the_next_poll() {
+        let dir = std::env::temp_dir().join(format!("claude-rpc-renewal-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        let response = json!({"access_token": "new", "refresh_token": "next", "expires_in": 60});
+
+        // The file cannot be read or written: the response stays in memory.
+        fs::create_dir_all(&path).unwrap();
+        assert_eq!(
+            save_renewal(&path, response.clone(), "used".into()),
+            Err(RenewError::WriteFailed)
+        );
+        assert_eq!(
+            unsaved_renewal().take(),
+            Some(("used".to_string(), response.clone()))
+        );
+        fs::remove_dir(&path).unwrap();
+
+        // Usable again: saved, other keys kept.
+        let stored = json!({
+            "claudeAiOauth": {"accessToken": "old", "refreshToken": "used", "scopes": ["a"]},
+            "mcpOAuth": {"server": {}}
+        });
+        fs::write(&path, stored.to_string()).unwrap();
+        assert_eq!(
+            save_renewal(&path, response.clone(), "used".into()),
+            Ok("new".into())
+        );
+        let saved = read_credentials(&path).unwrap();
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "next");
+        assert_eq!(saved["claudeAiOauth"]["scopes"], json!(["a"]));
+        assert_eq!(saved["mcpOAuth"], stored["mcpOAuth"]);
+
+        // Claude Code signed in meanwhile: its file is left alone.
+        assert_eq!(
+            save_renewal(&path, response, "used".into()),
+            Err(RenewError::Changed)
+        );
+        assert_eq!(read_credentials(&path).unwrap(), saved);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

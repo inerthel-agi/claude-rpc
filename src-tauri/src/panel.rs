@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -24,9 +24,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    GetCursorPos, RegisterClassW, RegisterWindowMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HC_ACTION, HHOOK, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WM_XBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    FindWindowW, GetCursorPos, GetWindowRect, IsWindowVisible, RegisterClassW,
+    RegisterWindowMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK,
+    MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_RBUTTONUP, WM_XBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 const WM_TRAY: u32 = WM_APP + 7;
@@ -38,15 +39,20 @@ const CHART_WIDTH: f32 = PANEL_WIDTH - 32.0;
 struct Icon {
     hwnd: HWND,
     data: NOTIFYICONDATAW,
+    /// In the notification area: false until Explorer accepts it (sign-in, restarts).
+    added: bool,
 }
 
 struct Panel {
     window: TrayPanel,
     /// Where the right-click happened, in physical screen pixels.
     cursor: (i32, i32),
+    /// The hidden-icons flyout, when the icon was clicked in it.
+    flyout: Option<(i32, i32, i32, i32)>,
     height: f32,
     shown: Option<(view::PanelView, Vec<String>, bool, bool, bool)>,
     _tick: slint::Timer,
+    _follow: slint::Timer,
     _click_away: Option<ClickAway>,
 }
 
@@ -99,8 +105,9 @@ thread_local! {
     // All of this lives on the event-loop thread, which also runs the icon's window procedure.
     static ICON: RefCell<Option<Icon>> = const { RefCell::new(None) };
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
-    /// Set while the panel window is created, for the window attributes hook.
-    static CREATING_PANEL: Cell<bool> = const { Cell::new(false) };
+    /// Set while the panel window is created, for the window attributes hook:
+    /// whether it takes the focus.
+    static CREATING_PANEL: Cell<Option<bool>> = const { Cell::new(None) };
     static CLOSED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The open panel on screen (left, top, right, bottom), in physical pixels.
     static PANEL_RECT: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
@@ -113,10 +120,11 @@ pub(crate) fn select_backend() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attributes| {
-            if !CREATING_PANEL.get() {
+            let Some(takes_focus) = CREATING_PANEL.get() else {
                 return attributes;
-            }
+            };
             attributes
+                .with_active(takes_focus)
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_window_level(winit::window::WindowLevel::AlwaysOnTop)
@@ -142,6 +150,8 @@ pub(crate) fn tray_rgba() -> Option<(Vec<u8>, u32, u32)> {
     ))
 }
 
+/// Adds the icon to the notification area. Called again after a failure, it
+/// only repeats the add: the window and the picture are made once.
 pub(crate) fn add_icon(
     rgba: &[u8],
     width: u32,
@@ -149,45 +159,65 @@ pub(crate) fn add_icon(
     tip: &str,
 ) -> windows::core::Result<()> {
     unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("ClaudeRpcTray"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        // A hidden top-level window that is never shown: it receives the icon's
-        // mouse events and the TaskbarCreated broadcast, which a message-only
-        // window would miss.
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("ClaudeRpcTray"),
-            PCWSTR::null(),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?;
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY,
-            hIcon: icon_handle(rgba, width, height)?,
-            ..Default::default()
-        };
-        write_tip(&mut data, tip);
-        Shell_NotifyIconW(NIM_ADD, &data).ok()?;
-        ICON.with(|slot| *slot.borrow_mut() = Some(Icon { hwnd, data }));
+        if ICON.with(|slot| slot.borrow().is_none()) {
+            let instance = GetModuleHandleW(None)?;
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("ClaudeRpcTray"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            // A hidden top-level window that is never shown: it receives the icon's
+            // mouse events and the TaskbarCreated broadcast, which a message-only
+            // window would miss.
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("ClaudeRpcTray"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon_handle(rgba, width, height)?,
+                ..Default::default()
+            };
+            ICON.with(|slot| {
+                *slot.borrow_mut() = Some(Icon {
+                    hwnd,
+                    data,
+                    added: false,
+                })
+            });
+        }
+        ICON.with(|slot| -> windows::core::Result<()> {
+            match slot.borrow_mut().as_mut() {
+                Some(icon) if !icon.added => {
+                    write_tip(&mut icon.data, tip);
+                    // An add that timed out can still have worked: adding again
+                    // then fails, updating does not.
+                    if !Shell_NotifyIconW(NIM_ADD, &icon.data).as_bool() {
+                        Shell_NotifyIconW(NIM_MODIFY, &icon.data).ok()?;
+                    }
+                    icon.added = true;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        })
     }
-    Ok(())
 }
 
 /// Event-loop thread only.
@@ -275,10 +305,10 @@ unsafe extern "system" fn window_proc(
         return LRESULT(0);
     }
     if msg == taskbar_created() {
-        // Explorer restarted and forgot the icon.
+        // Explorer restarted, or started after the app: it needs the icon (again).
         ICON.with(|slot| {
-            if let Some(icon) = slot.borrow().as_ref() {
-                let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &icon.data) };
+            if let Some(icon) = slot.borrow_mut().as_mut() {
+                icon.added = unsafe { Shell_NotifyIconW(NIM_ADD, &icon.data) }.as_bool();
             }
         });
         return LRESULT(0);
@@ -303,9 +333,13 @@ fn toggle(cursor: (i32, i32)) {
 }
 
 fn open(cursor: (i32, i32)) {
-    CREATING_PANEL.set(true);
+    // The flyout closes when another window takes the focus. Opened from it, the
+    // panel stays out of the way instead: both remain visible, and it closes
+    // with the flyout.
+    let flyout = hidden_icons_flyout(cursor);
+    CREATING_PANEL.set(Some(flyout.is_none()));
     let window = TrayPanel::new();
-    CREATING_PANEL.set(false);
+    CREATING_PANEL.set(None);
     let Ok(window) = window else {
         return;
     };
@@ -319,12 +353,26 @@ fn open(cursor: (i32, i32)) {
     });
     let tick = slint::Timer::default();
     tick.start(slint::TimerMode::Repeated, Duration::from_secs(1), refresh);
+    let follow = slint::Timer::default();
+    if let Some(flyout) = flyout {
+        follow.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(150),
+            move || {
+                if hidden_icons_flyout(centre(flyout)).is_none() {
+                    close();
+                }
+            },
+        );
+    }
     let mut panel = Panel {
         window,
         cursor,
+        flyout,
         height: 0.0,
         shown: None,
         _tick: tick,
+        _follow: follow,
         _click_away: None,
     };
     panel.update();
@@ -342,10 +390,37 @@ fn open(cursor: (i32, i32)) {
         };
         if let Ok(frame) = window.window().winit_window().await {
             crate::paint_frame(window.window(), &window.global::<Theme>());
-            frame.focus_window();
+            if flyout.is_none() {
+                frame.focus_window();
+            } else {
+                never_activate(&frame);
+            }
+            // Before the window exists the scale factor is 1: place it again at its real size.
+            PANEL.with(|slot| {
+                if let Some(panel) = slot.borrow_mut().as_mut() {
+                    panel.height = -1.0;
+                    panel.place();
+                }
+            });
         }
     });
     PANEL.with(|slot| *slot.borrow_mut() = Some(panel));
+}
+
+/// Keeps clicks in the panel from giving it the focus.
+fn never_activate(frame: &winit::window::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(RawWindowHandle::Win32(handle)) = frame.window_handle().map(|handle| handle.as_raw())
+    {
+        let hwnd = HWND(handle.hwnd.get() as _);
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+        }
+    }
 }
 
 /// Closes the panel from a fresh event-loop turn: this often runs inside one of its own callbacks.
@@ -371,13 +446,19 @@ fn wire(window: &TrayPanel) {
     window.on_toggle_pause(crate::toggle_pause);
     window.on_pause(|value| crate::pause(&value));
     window.on_set_mode(|mode| crate::set_mode(&mode));
+    // Off the event-loop thread: launching reads the registry (reg.exe), and the
+    // mouse hook of an open panel must not wait for it.
     window.on_open_desktop(|| {
         close();
-        let _ = launch::open_desktop();
+        std::thread::spawn(|| {
+            let _ = launch::open_desktop();
+        });
     });
     window.on_open_code(|| {
         close();
-        let _ = launch::open_code();
+        std::thread::spawn(|| {
+            let _ = launch::open_code();
+        });
     });
     window.on_open_settings(|| {
         close();
@@ -466,12 +547,12 @@ impl Panel {
         let (work, scale, edge) = monitor_work_area(self.cursor);
         // 12px off the taskbar and the screen edges, like Windows 11's own flyouts.
         let margin = (12.0 * scale).round() as i32;
-        let size = (
-            (PANEL_WIDTH * scale).round() as i32,
-            // Never taller than the screen: the lowest rows are then cut off.
-            ((height * scale).round() as i32).min(work.3 - work.1 - 2 * margin),
-        );
-        let (x, y) = panel_position(self.cursor, size, work, margin, edge);
+        let (work, anchor) = match self.flyout {
+            Some(flyout) => beside_flyout(work, flyout, edge),
+            None => (work, self.cursor),
+        };
+        let size = panel_size(height, scale, work, margin);
+        let (x, y) = panel_position(anchor, size, work, margin, edge);
         let window = self.window.window();
         window.set_size(slint::PhysicalSize::new(size.0 as u32, size.1 as u32));
         window.set_position(slint::PhysicalPosition::new(x, y));
@@ -519,11 +600,65 @@ fn monitor_work_area(point: (i32, i32)) -> ((i32, i32, i32, i32), f32, u32) {
     }
 }
 
+/// The visible part of the hidden-icons flyout, if `cursor` is in it.
+fn hidden_icons_flyout(cursor: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    // Windows 11 leaves 12px for the shadow around its flyout; Windows 10 has none.
+    [
+        (w!("TopLevelWindowForOverflowXamlIsland"), 12.0),
+        (w!("NotifyIconOverflowWindow"), 0.0),
+    ]
+    .into_iter()
+    .find_map(|(class, shadow)| unsafe {
+        let hwnd = FindWindowW(class, None).ok()?;
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        let rect = (r.left, r.top, r.right, r.bottom);
+        if !IsWindowVisible(hwnd).as_bool() || !rect_contains(rect, cursor) {
+            return None;
+        }
+        let inset = (shadow * monitor_work_area(cursor).1).round() as i32;
+        Some((
+            rect.0 + inset,
+            rect.1 + inset,
+            rect.2 - inset,
+            rect.3 - inset,
+        ))
+    })
+}
+
+/// The work area that the hidden-icons `flyout` leaves free on the far side of
+/// the taskbar, and the flyout's centre: the panel docks to the flyout as it
+/// does to the taskbar, instead of covering it.
+fn beside_flyout(
+    mut work: (i32, i32, i32, i32),
+    flyout: (i32, i32, i32, i32),
+    edge: u32,
+) -> ((i32, i32, i32, i32), (i32, i32)) {
+    match edge {
+        0 => work.0 = flyout.2,
+        1 => work.1 = flyout.3,
+        2 => work.2 = flyout.0,
+        _ => work.3 = flyout.1,
+    }
+    (work, centre(flyout))
+}
+
+fn centre(rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2)
+}
+
+/// Physical size of the panel for a content height in logical pixels. Never
+/// taller than the work area: the content scrolls inside it (ui/app.slint).
+fn panel_size(height: f32, scale: f32, work: (i32, i32, i32, i32), margin: i32) -> (i32, i32) {
+    (
+        (PANEL_WIDTH * scale).round() as i32,
+        ((height * scale).round() as i32).min(work.3 - work.1 - 2 * margin),
+    )
+}
+
 /// Top-left corner of a panel of `size` opened from a tray click at `cursor`.
 /// It docks `margin` away from the taskbar's `edge` and is centred on the
-/// cursor along it. The cursor's distance from the taskbar is ignored: an icon
-/// in the hidden-icons flyout sits well above the taskbar, and anchoring to
-/// it would leave the panel hanging in mid-screen.
+/// cursor along it, whatever the cursor's distance from the taskbar.
 fn panel_position(
     cursor: (i32, i32),
     size: (i32, i32),
@@ -556,7 +691,7 @@ mod tests {
             panel_position((1500, 1060), size, (0, 0, 1920, 1032), 12, 3),
             (1260, 420)
         );
-        // Icon in the hidden-icons flyout, 150px above the taskbar: still docked.
+        // Clicked 150px above the taskbar: still docked.
         assert_eq!(
             panel_position((1800, 880), size, (0, 0, 1920, 1032), 12, 3),
             (1428, 420)
@@ -580,6 +715,36 @@ mod tests {
             panel_position((-50, 1060), size, (-1920, 0, 0, 1040), 12, 3),
             (-492, 428)
         );
+    }
+
+    #[test]
+    fn panel_docks_to_the_hidden_icons_flyout_without_covering_it() {
+        let (size, screen) = ((320, 660), (0, 0, 2560, 1395));
+        let flyout = (1281, 1253, 1491, 1383);
+        // Bottom taskbar: 12px above the flyout, centred on it.
+        let (work, anchor) = beside_flyout(screen, flyout, 3);
+        let (x, y) = panel_position(anchor, size, work, 12, 3);
+        assert_eq!((x, y + size.1), (1386 - 160, 1253 - 12));
+        // Near the right edge the panel stays on the screen.
+        let (work, anchor) = beside_flyout(screen, (2340, 1253, 2550, 1383), 3);
+        assert_eq!(panel_position(anchor, size, work, 12, 3).0, 2560 - 12 - 320);
+        // Less room above the flyout than the content needs: the panel gets shorter.
+        let (work, _) = beside_flyout((0, 0, 1920, 1032), (1500, 800, 1700, 1020), 3);
+        assert_eq!(panel_size(900.0, 1.0, work, 12), (320, 800 - 24));
+        // The other edges: on the far side of the flyout from the taskbar.
+        assert_eq!(beside_flyout(screen, flyout, 0).0 .0, 1491);
+        assert_eq!(beside_flyout(screen, flyout, 1).0 .1, 1383);
+        assert_eq!(beside_flyout(screen, flyout, 2).0 .2, 1281);
+    }
+
+    #[test]
+    fn panel_height_is_capped_by_the_work_area() {
+        // 150 % on a 1080p screen: 900 logical px would be 1350 physical.
+        assert_eq!(
+            panel_size(900.0, 1.5, (0, 0, 1920, 1032), 18),
+            (480, 1032 - 36)
+        );
+        assert_eq!(panel_size(400.0, 1.0, (0, 0, 1920, 1080), 12), (320, 400));
     }
 
     #[test]

@@ -21,7 +21,7 @@ To build from source:
 
 Download one of these files from the latest GitHub release:
 
-- `Claude.RPC_4.1.1_x64-setup.exe`: installer. It installs to `%LOCALAPPDATA%\Claude RPC` and replaces an earlier version in place.
+- `Claude.RPC_4.1.2_x64-setup.exe`: installer. It installs to `%LOCALAPPDATA%\Claude RPC` and replaces an earlier version in place.
 - `claude-rpc.exe`: portable executable.
 
 Updates:
@@ -81,7 +81,7 @@ Settings are stored in `%USERPROFILE%\.claude-rpc\config.json`. The settings win
 | `showLimits` | bool | `true` | Show usage limits on Discord. |
 | `showLimit5h`, `showLimitAll`, `showLimitFable` | bool | `true` | Choose the 5-hour, weekly and Fable weekly limits shown on Discord. Claude Ultra has no 5-hour limit. |
 | `detailsTemplate`, `stateTemplate` | string | `""` | Custom Discord lines. Empty uses the default text. |
-| `privateProjects` | string list | `[]` | Folder names or paths whose sessions are never published. Nothing is published while any session in these folders was active in the last 10 minutes. |
+| `privateProjects` | string list | `[]` | Folder names or paths whose sessions are never published. A name also covers its subfolders. Nothing is published while any session in these folders was active in the last 10 minutes, or while the folder of a running session is unknown. |
 | `hideInChat` | bool | `false` | Publish nothing while the Claude Desktop Chat tab is open. |
 | `alert80`, `alert95`, `alertReset` | bool | `true` | Windows notifications for the 5-hour session, or the weekly limit on Claude Ultra. |
 | `language` | string | `auto` | Interface language: `auto`, `en` or `fr`. |
@@ -122,7 +122,7 @@ Environment variables:
 
 ## License
 
-[MIT with the No Claude condition](LICENSE).
+MIT. See `LICENSE`.
 
 The interface uses [Slint](https://slint.dev) under the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0. This badge is the attribution that license requires:
 

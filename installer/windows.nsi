@@ -29,7 +29,9 @@ SetCompressor /SOLID lzma
 Name "${PRODUCT}"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\${PRODUCT}"
-VIProductVersion "${VERSION}.0"
+; Windows only takes digits here: "4.2.0-rc.1" becomes "4.2.0".
+!searchparse "${VERSION}-" "" VERSION_NUMBER "-"
+VIProductVersion "${VERSION_NUMBER}.0"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "${PRODUCT} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
@@ -64,6 +66,10 @@ Function .onInit
   ${GetOptions} $0 "/R" $1
   ${IfNot} ${Errors}
     StrCpy $Relaunch 1
+  ${EndIf}
+  ; /D= has already set $INSTDIR before this runs: any other folder than the default was asked for.
+  ${If} $INSTDIR != "$LOCALAPPDATA\${PRODUCT}"
+    Return
   ${EndIf}
   ; An earlier install elsewhere (the Tauri installer let you pick the folder).
   ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
@@ -110,16 +116,18 @@ Section "Install"
     Abort "Could not write $INSTDIR\${EXE}"
   ${EndIf}
   SetOverwrite on
+  ; Toast notifications take an image file: the .exe is not one.
+  File "/oname=icon.png" "..\logo\clawd.png"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${EXE}" "--settings"
   ; Lets Windows attribute the app's notifications to it.
   WriteRegStr HKCU "${NOTIFY_KEY}" "DisplayName" "${PRODUCT}"
-  WriteRegStr HKCU "${NOTIFY_KEY}" "IconUri" "$INSTDIR\${EXE}"
+  WriteRegStr HKCU "${NOTIFY_KEY}" "IconUri" "$INSTDIR\icon.png"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" '"$INSTDIR\${EXE}"'
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" '"$INSTDIR"'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "MainBinaryName" "${EXE}"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
@@ -136,6 +144,7 @@ Section "Uninstall"
   !insertmacro StopApp
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\uninstall.exe"
+  Delete "$INSTDIR\icon.png"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${PRODUCT}.lnk"
   ; The Tauri installers could also leave a desktop shortcut.

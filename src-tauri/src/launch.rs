@@ -85,6 +85,15 @@ fn is_windows_apps(dir: &Path) -> bool {
         .ends_with("\\microsoft\\windowsapps")
 }
 
+// wt.exe splits its command line on ';', and cmd.exe reads & | < > ^ % and "
+// in the path it runs even inside quotes. Such a path skips Windows Terminal
+// for a plain console, which gets it safely (see platform::cmd_running).
+#[cfg(any(windows, test))]
+fn has_cmd_syntax(path: &Path) -> bool {
+    path.to_string_lossy()
+        .contains(['&', '|', '<', '>', '^', '%', '"', ';'])
+}
+
 // Session variables set by Claude Code / Claude Desktop for their children
 // (CLAUDECODE, CLAUDE_CODE_CHILD_SESSION, CLAUDE_CODE_SESSION_ID, CLAUDE_PID,
 // ANTHROPIC_BASE_URL…). `name` is upper-case.
@@ -160,8 +169,7 @@ mod platform {
                     .join("wt.exe")
             })
             .filter(|path| path.is_file())
-            // wt.exe splits its command line on ';'.
-            .filter(|_| !claude.to_string_lossy().contains(';'))
+            .filter(|_| !super::has_cmd_syntax(claude))
             .filter(|_| {
                 home.as_ref()
                     .is_none_or(|home| !home.to_string_lossy().contains(';'))
@@ -177,12 +185,8 @@ mod platform {
                 command
             }
             None => {
-                let mut command = Command::new("cmd.exe");
-                command
-                    // call keeps cmd from stripping the quotes of a path
-                    // with spaces and ( ) & characters.
-                    .raw_arg(format!("/d /k call \"{}\"", claude.display()))
-                    .creation_flags(CREATE_NEW_CONSOLE);
+                let mut command = cmd_running(claude, "/k");
+                command.creation_flags(CREATE_NEW_CONSOLE);
                 command
             }
         };
@@ -193,6 +197,17 @@ mod platform {
             .spawn()
             .map(drop)
             .map_err(|err| err.to_string())
+    }
+
+    // cmd.exe running `program`. The path goes through a variable: cmd does not
+    // expand its value again, so a % in a folder name stays as it is, and the
+    // quotes cover & and ^. /s strips the outer pair of quotes only.
+    pub(super) fn cmd_running(program: &Path, switch: &str) -> Command {
+        let mut command = Command::new("cmd.exe");
+        command
+            .env("CLAUDE_RPC_LAUNCH", program)
+            .raw_arg(format!("/d /s {switch} \"\"%CLAUDE_RPC_LAUNCH%\"\""));
+        command
     }
 
     // Drops the variables a Claude Code / Claude Desktop session sets for its
@@ -338,6 +353,38 @@ mod tests {
             Some(Desktop::Exe(classic.join("claude.exe")))
         );
         let _ = fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn paths_with_cmd_syntax_skip_windows_terminal() {
+        assert!(has_cmd_syntax(Path::new(
+            r"C:\Users\a&b\.local\bin\claude.exe"
+        )));
+        assert!(has_cmd_syntax(Path::new(r"C:\x;y\claude.exe")));
+        assert!(has_cmd_syntax(Path::new(r"C:\50%\claude.exe")));
+        assert!(!has_cmd_syntax(Path::new(
+            r"C:\Users\Zoë Dupont\.local\bin\claude.exe"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_runs_a_path_with_its_own_syntax_in_it() {
+        // %OS% is always defined: expanding it would lose the folder.
+        let root = temp_dir("cmd");
+        for name in ["plain", "a&b (c)", "50% %OS%", "x^y!z; w"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("claude.cmd");
+            fs::write(&script, "@echo started").unwrap();
+            let output = platform::cmd_running(&script, "/c").output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "started",
+                "{name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,5 +1,26 @@
 # Changelog
 
+## v4.1.2 (2026-12-22)
+
+### Fixed
+- **Tray menu**: opened from the hidden-icons flyout, it now sits 12 px above the flyout instead of covering it. Both stay visible and close together. The menu scrolls when the screen is too short for it, opens at the right size when Windows scaling is above 100 %, and no longer slows the mouse while it launches Claude.
+- **Claude Code sign-in**: when the credentials file could not be written after a token renewal, the new token was lost and Claude Code had to sign in again. The write is now retried and the token kept until it succeeds. A token refused right after a renewal is no longer renewed again every 10 minutes, and a new `/login` is picked up within 5 seconds in every case.
+- **Private projects**: the activity could still be published when the folder of the running session was unknown, or was read from an old session. A relative path (`clients/acme`), a drive (`D:\`) and the subfolders of a named folder are now matched.
+- **Custom text**: a session title that contained a variable such as `{project}` showed its value.
+- **Usage**: a Claude Desktop reading no longer replaces a newer value or the exact reset time, and the 24-hour chart no longer adds points when nothing was read.
+- **Alerts**: a reset no longer also sends the 80 % alert, a jump from below 80 % to 95 % is announced when only the 80 % alert is on, and a limit missing for a moment no longer resets the alerts.
+- **Model and effort**: ids such as `claude-opus-5.6` and `claude-opus-5-1m` show the right version, a conversation title is no longer read as the model or the effort, and an older `/model` command no longer hides the model in use.
+- **Sessions**: Claude Code started by an editor or a script is no longer counted as a terminal session when its options are quoted. The Microsoft Store version of Claude Desktop is recognised.
+- **Discord**: a broken or closed connection is reopened instead of being taken for a refused activity, and the other Discord connections are tried when the first one does not answer.
+- **Start with Windows** showed as off when the Windows user name has an accented letter.
+- **Launch Claude Code** works when its folder name contains `&`, `^` or `%`.
+- The settings window comes back when it was minimized. The tray icon is added again when Windows Explorer was not ready at sign-in; the app used to quit.
+- Settings: long rows wrap instead of being cut in French, disabled controls no longer react to the keyboard, and the 24-hour chart option is greyed out when the 5-hour session is hidden.
+- **Installer**: `/D=` is no longer ignored when an earlier install exists, and notifications show the Claude RPC picture.
+
+### Changed
+- With a private project set, the activity is also hidden once the session in use has not been written for 10 minutes, because its folder can no longer be confirmed.
+
 ## v4.1.1 (2026-11-23)
 
 ### Fixed

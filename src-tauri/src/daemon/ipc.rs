@@ -3,24 +3,25 @@
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::{
     fs::{File, OpenOptions},
+    os::windows::io::AsRawHandle,
     thread,
-    time::Duration,
 };
 #[cfg(unix)]
-use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
+use std::{os::unix::net::UnixStream, path::PathBuf};
 
 #[cfg(windows)]
 use windows::Win32::{Foundation::HANDLE, System::Pipes::PeekNamedPipe};
 
-#[cfg(windows)]
-use super::now_ms;
 use super::sanitize_discord_user;
 
 const IPC_READ_TIMEOUT_MS: u64 = 5_000;
+const IPC_MAX_FRAME_LEN: usize = 1024 * 1024;
+
 pub(crate) struct DiscordIpc {
     connection: IpcConnection,
     pub(crate) username: Option<String>,
@@ -32,17 +33,6 @@ enum IpcConnection {
     File(File),
     #[cfg(unix)]
     Unix(UnixStream),
-}
-
-impl Read for IpcConnection {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            #[cfg(windows)]
-            Self::File(file) => file.read(buf),
-            #[cfg(unix)]
-            Self::Unix(stream) => stream.read(buf),
-        }
-    }
 }
 
 impl Write for IpcConnection {
@@ -66,72 +56,159 @@ impl Write for IpcConnection {
 }
 
 impl IpcConnection {
-    /// Block until at least `needed` bytes can be read without the following
-    /// `read_exact` blocking, or fail after `IPC_READ_TIMEOUT_MS`. This bounds the
-    /// single daemon thread (and Quit's `handle.join`) so a wedged Discord that
-    /// accepts the SET_ACTIVITY write but never answers can no longer hang it
-    /// forever — a timeout/closed-pipe surfaces as `Err`, and the run loop drops
-    /// the connection and reconnects on the next tick. On Unix the stream's own
-    /// read timeout already enforces this, so it is a no-op there.
-    fn await_readable(&self, needed: usize) -> std::io::Result<()> {
+    /// Fill `buf` before `deadline`, taking bytes as they arrive so that a frame
+    /// larger than the pipe buffer still completes.
+    fn read_exact_until(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
         match self {
             #[cfg(windows)]
-            Self::File(file) => wait_pipe_readable(file, needed),
+            Self::File(file) => read_pipe_until(file, buf, deadline),
             #[cfg(unix)]
-            Self::Unix(_) => {
-                let _ = needed;
-                Ok(())
-            }
+            Self::Unix(stream) => read_stream_until(stream, buf, deadline),
         }
     }
 }
 
 // Windows named pipes opened as a plain blocking `File` cannot use
-// `set_read_timeout`. Poll `PeekNamedPipe` (non-destructive) until enough bytes
-// are buffered that the subsequent `read_exact` returns immediately, bailing out
-// on a closed pipe or after the timeout budget.
+// `set_read_timeout`. PeekNamedPipe (non-destructive) reports how many bytes are
+// buffered; read only those so nothing blocks, and check the deadline each poll.
 #[cfg(windows)]
-fn wait_pipe_readable(file: &File, needed: usize) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    if needed == 0 {
-        return Ok(());
-    }
-    let handle = HANDLE(file.as_raw_handle());
-    let deadline = now_ms().saturating_add(IPC_READ_TIMEOUT_MS);
-    loop {
-        let mut available: u32 = 0;
-        unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.map_err(
-            |_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "discord ipc pipe closed"),
-        )?;
-        if available as usize >= needed {
-            return Ok(());
-        }
-        if now_ms() >= deadline {
+fn read_pipe_until<R: Read + AsRawHandle>(
+    pipe: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let handle = HANDLE(pipe.as_raw_handle());
+    let mut filled = 0;
+    while filled < buf.len() {
+        if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "discord ipc read timed out",
             ));
         }
-        thread::sleep(Duration::from_millis(25));
+        let mut available: u32 = 0;
+        unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.map_err(
+            |_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "discord ipc pipe closed"),
+        )?;
+        if available == 0 {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        let take = (available as usize).min(buf.len() - filled);
+        pipe.read_exact(&mut buf[filled..filled + take])?;
+        filled += take;
     }
+    Ok(())
+}
+
+// Unix sockets only have a per-read timeout, so re-arm it with what is left of
+// the deadline before every read.
+#[cfg(unix)]
+fn read_stream_until(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "discord ipc read timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "discord ipc closed",
+                ))
+            }
+            Ok(read) => filled += read,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// A stream-level failure: the caller drops the connection. InvalidData is
+/// reserved for a rejected SET_ACTIVITY (see `read_response`).
+fn frame_error(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, msg)
+}
+
+/// Opcode and payload length from a frame header. An oversized frame means the
+/// stream is out of sync.
+fn frame_header(header: [u8; 8]) -> std::io::Result<(u32, usize)> {
+    let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if len > IPC_MAX_FRAME_LEN {
+        return Err(frame_error("discord ipc frame too large"));
+    }
+    Ok((opcode, len))
+}
+
+/// Parse a frame payload. CLOSE (opcode 2) ends the connection before its
+/// payload is parsed, since Discord may send it empty.
+fn frame_value(opcode: u32, payload: &[u8]) -> std::io::Result<Value> {
+    if opcode == 2 {
+        return Err(frame_error("discord closed ipc"));
+    }
+    serde_json::from_slice(payload).map_err(|_| frame_error("discord ipc: invalid json payload"))
+}
+
+/// Username from the reply to the handshake. Anything but READY (an ERROR from
+/// a pipe that is not Discord, say) means this slot is unusable.
+fn handshake_username(ready: &Value) -> std::io::Result<Option<String>> {
+    if ready.get("evt").and_then(Value::as_str) != Some("READY") {
+        return Err(frame_error("discord ipc: handshake not READY"));
+    }
+    Ok(ready
+        .get("data")
+        .and_then(|data| data.get("user"))
+        .and_then(|user| user.get("username"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_discord_user))
 }
 
 impl DiscordIpc {
     pub(crate) fn connect(client_id: &str) -> std::io::Result<Self> {
-        let mut client = Self {
-            connection: connect_discord_ipc()?,
-            username: None,
-            nonce: 0,
-        };
-        client.send_frame(0, &json!({ "v": 1, "client_id": client_id }))?;
-        let ready = client.read_frame()?;
-        client.username = ready
-            .get("data")
-            .and_then(|data| data.get("user"))
-            .and_then(|user| user.get("username"))
-            .and_then(Value::as_str)
-            .and_then(sanitize_discord_user);
-        Ok(client)
+        // One budget for every slot: run() retries on each tick while Discord is
+        // closed, so the whole scan must stay bounded. A slot gets half of what is
+        // left, so a silent one cannot starve those after it.
+        let deadline = Instant::now() + Duration::from_millis(IPC_READ_TIMEOUT_MS);
+        for connection in discord_ipc_connections() {
+            let now = Instant::now();
+            let slot_deadline = now + deadline.saturating_duration_since(now) / 2;
+            let mut client = Self {
+                connection,
+                username: None,
+                nonce: 0,
+            };
+            if client.handshake(client_id, slot_deadline).is_ok() {
+                return Ok(client);
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "discord ipc",
+        ))
+    }
+
+    fn handshake(&mut self, client_id: &str, deadline: Instant) -> std::io::Result<()> {
+        self.send_frame(0, &json!({ "v": 1, "client_id": client_id }))?;
+        let ready = self.read_frame(deadline)?;
+        self.username = handshake_username(&ready)?;
+        Ok(())
     }
 
     pub(crate) fn set_activity(&mut self, activity: Value) -> std::io::Result<()> {
@@ -161,8 +238,10 @@ impl DiscordIpc {
     }
 
     fn read_response(&mut self, nonce: &str) -> std::io::Result<()> {
+        // One deadline for the whole round trip, not one per frame.
+        let deadline = Instant::now() + Duration::from_millis(IPC_READ_TIMEOUT_MS);
         for _ in 0..4 {
-            let frame = self.read_frame()?;
+            let frame = self.read_frame(deadline)?;
             if frame.get("nonce").and_then(Value::as_str) == Some(nonce) {
                 if frame.get("evt").and_then(Value::as_str) == Some("ERROR") {
                     // Rejected payload, connection still healthy.
@@ -199,80 +278,55 @@ impl DiscordIpc {
         self.connection.flush()
     }
 
-    fn read_frame(&mut self) -> std::io::Result<Value> {
+    fn read_frame(&mut self, deadline: Instant) -> std::io::Result<Value> {
         // Bound the loop: a peer that only ever sends PING (opcode 3) must not
         // be able to keep this thread spinning forever.
         for _ in 0..16 {
             let mut header = [0u8; 8];
-            self.connection.await_readable(header.len())?;
-            self.connection.read_exact(&mut header)?;
-            let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
-            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-            if len > 1024 * 1024 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "discord ipc frame too large",
-                ));
-            }
+            self.connection.read_exact_until(&mut header, deadline)?;
+            let (opcode, len) = frame_header(header)?;
             let mut payload = vec![0u8; len];
-            self.connection.await_readable(len)?;
-            self.connection.read_exact(&mut payload)?;
-            let value: Value = serde_json::from_slice(&payload)?;
+            self.connection.read_exact_until(&mut payload, deadline)?;
+            let value = frame_value(opcode, &payload)?;
             match opcode {
                 1 => return Ok(value),
-                2 => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "discord closed ipc",
-                    ));
-                }
                 3 => {
                     let _ = self.send_frame(4, &value);
                 }
-                4 => {}
                 _ => {}
             }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "discord ipc: too many control frames",
-        ))
+        Err(frame_error("discord ipc: too many control frames"))
     }
 }
 
+// Each slot is opened only when reached, so a failed handshake moves on without
+// keeping the previous pipe open. With Discord closed, every open fails at once.
 #[cfg(windows)]
-fn connect_discord_ipc() -> std::io::Result<IpcConnection> {
-    for id in 0..10 {
+fn discord_ipc_connections() -> impl Iterator<Item = IpcConnection> {
+    (0..10).filter_map(|id| {
         let path = format!(r"\\?\pipe\discord-ipc-{id}");
-        if let Ok(candidate) = OpenOptions::new().read(true).write(true).open(path) {
-            return Ok(IpcConnection::File(candidate));
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "discord ipc",
-    ))
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()
+            .map(IpcConnection::File)
+    })
 }
 
 #[cfg(unix)]
-fn connect_discord_ipc() -> std::io::Result<IpcConnection> {
-    for base in discord_ipc_roots() {
-        for id in 0..10 {
-            let path = base.join(format!("discord-ipc-{id}"));
-            if let Ok(stream) = UnixStream::connect(path) {
-                // Bound blocking reads/writes so a wedged Discord can't hang the
-                // single daemon thread (and Quit's handle.join) forever; a timeout
-                // surfaces as Err and the run loop reconnects on the next tick.
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(IPC_READ_TIMEOUT_MS)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(IPC_READ_TIMEOUT_MS)));
-                return Ok(IpcConnection::Unix(stream));
-            }
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "discord ipc",
-    ))
+fn discord_ipc_connections() -> impl Iterator<Item = IpcConnection> {
+    discord_ipc_roots()
+        .into_iter()
+        .flat_map(|base| (0..10).map(move |id| base.join(format!("discord-ipc-{id}"))))
+        .filter_map(|path| UnixStream::connect(path).ok())
+        .map(|stream| {
+            // Bound blocking writes so a wedged Discord can't hang the daemon
+            // thread (and Quit's handle.join); reads are re-armed per call.
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(IPC_READ_TIMEOUT_MS)));
+            IpcConnection::Unix(stream)
+        })
 }
 
 #[cfg(unix)]
@@ -293,5 +347,111 @@ fn discord_ipc_roots() -> Vec<PathBuf> {
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| existing == &path) {
         paths.push(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_frame_drops_the_connection() {
+        let mut header = [0u8; 8];
+        header[4..8].copy_from_slice(&((IPC_MAX_FRAME_LEN as u32) + 1).to_le_bytes());
+        let err = frame_header(header).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn close_frame_with_empty_payload_drops_the_connection() {
+        let err = frame_value(2, &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn invalid_json_drops_the_connection() {
+        let err = frame_value(1, b"{").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn handshake_requires_ready_and_reads_username() {
+        let error = json!({ "cmd": "DISPATCH", "evt": "ERROR", "data": {} });
+        let err = handshake_username(&error).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+
+        let ready = json!({ "evt": "READY", "data": { "user": { "username": "alice" } } });
+        assert_eq!(
+            handshake_username(&ready).unwrap(),
+            Some("alice".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_times_out_at_the_deadline_on_a_silent_pipe() {
+        let (mut reader, _writer) = std::io::pipe().unwrap();
+        let start = Instant::now();
+        let mut buf = [0u8; 8];
+        let err = read_pipe_until(
+            &mut reader,
+            &mut buf,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_larger_than_pipe_buffer_is_read_in_chunks() {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let expected = vec![7u8; 300_000];
+        let data = expected.clone();
+        let feeder = std::thread::spawn(move || writer.write_all(&data).unwrap());
+        let mut out = vec![0u8; expected.len()];
+        read_pipe_until(
+            &mut reader,
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_times_out_at_the_deadline_on_a_silent_socket() {
+        let (_peer, mut stream) = UnixStream::pair().unwrap();
+        let start = Instant::now();
+        let mut buf = [0u8; 8];
+        let err = read_stream_until(
+            &mut stream,
+            &mut buf,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_larger_than_socket_buffer_is_read_in_chunks() {
+        let (mut peer, mut stream) = UnixStream::pair().unwrap();
+        let expected = vec![7u8; 300_000];
+        let data = expected.clone();
+        let feeder = std::thread::spawn(move || peer.write_all(&data).unwrap());
+        let mut out = vec![0u8; expected.len()];
+        read_stream_until(
+            &mut stream,
+            &mut out,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(out, expected);
     }
 }
