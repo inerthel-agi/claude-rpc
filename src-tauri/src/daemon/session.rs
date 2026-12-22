@@ -14,14 +14,21 @@ pub(super) fn read_session_info(prompts: &mut PromptCache) -> Option<SessionInfo
     let now = now_ms();
     let mut recent = Vec::new();
     let mut recent_cwds = Vec::new();
+    // A recent session whose folder cannot be read may be the active one.
+    let mut unknown_folder = false;
     for (path, mtime) in &candidates {
         if now.saturating_sub(*mtime) > RECENT_SESSION_MS {
             break;
         }
-        if let Some(cwd) = read_session_cwd(path).filter(|cwd| is_user_project_cwd(cwd)) {
-            if !recent_cwds.contains(&cwd) {
-                recent_cwds.push(cwd);
-            }
+        let Some(cwd) = read_session_cwd(path) else {
+            unknown_folder = true;
+            continue;
+        };
+        // Every recent folder feeds the private filter, background ones included.
+        if !recent_cwds.contains(&cwd) {
+            recent_cwds.push(cwd.clone());
+        }
+        if is_user_project_cwd(&cwd) {
             recent.push((path.clone(), *mtime));
         }
     }
@@ -43,12 +50,16 @@ pub(super) fn read_session_info(prompts: &mut PromptCache) -> Option<SessionInfo
     let model = model_from_lines(&lines);
     let (title, branch) = meta_from_lines(&lines);
     let (effort, effort_command_seen) = session_effort(&lines);
+    // An older fallback, or a session with an unreadable folder, may hide another
+    // project: the private filter must not trust this folder.
+    let cwd_stale = unknown_folder || !recent.iter().any(|(path, _)| *path == file);
     let cwd = read_session_cwd(&file);
     Some(SessionInfo {
         file,
         started_at_ms,
         model,
         cwd,
+        cwd_stale,
         title,
         branch,
         effort,
@@ -189,16 +200,18 @@ pub(super) fn read_session_cwd(path: &Path) -> Option<String> {
     let mut buf = vec![0; 32 * 1024];
     let len = file.read(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf[..len]);
-    for line in text.lines().take(20) {
-        let entry: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        if let Some(cwd) = entry.get("cwd").and_then(Value::as_str) {
-            return Some(cwd.to_string());
-        }
-    }
-    None
+    let text = text.trim_start_matches('\u{feff}');
+    let cwd = |line: &str| {
+        let entry = serde_json::from_str::<Value>(line).ok()?;
+        entry.get("cwd").and_then(Value::as_str).map(str::to_string)
+    };
+    text.lines().take(20).find_map(cwd).or_else(|| {
+        // A long first prompt fills the head: every later entry has the folder.
+        read_tail_lines(path, 256 * 1024)?
+            .iter()
+            .rev()
+            .find_map(|line| cwd(line))
+    })
 }
 
 // Claude Desktop runs worktree sessions in <project>\.claude\worktrees\<name>:
@@ -217,6 +230,7 @@ pub(super) fn project_root(cwd: &str) -> &str {
 pub(super) fn is_user_project_cwd(cwd: &str) -> bool {
     // Reject sessions whose cwd lives inside a hidden directory (e.g. C:\Users\x\.claude-mem\...)
     // Background subagents/observers run from these; real Claude Code sessions don't.
+    // They are skipped as the active session only: the private filter still reads their folder.
     project_root(cwd)
         .split(['/', '\\'])
         .filter(|seg| !seg.is_empty())
@@ -228,6 +242,7 @@ pub(super) fn read_session_start_ms(path: &Path) -> Option<u64> {
     let mut buf = vec![0; 8192];
     let len = file.read(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf[..len]);
+    let text = text.trim_start_matches('\u{feff}');
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         // A first line longer than the buffer is cut off: skip it, not the file.
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -253,8 +268,9 @@ pub(super) fn read_session_tail(path: &Path) -> Option<String> {
     model_from_lines(&read_tail_lines(path, 256 * 1024)?)
 }
 
+// The newest of a "/model" command and an assistant turn wins: Claude Code logs
+// both in order, and the turn after a command already runs on its model.
 pub(super) fn model_from_lines(lines: &[String]) -> Option<String> {
-    // Pass 1: latest "/model" command anywhere — user-set model wins
     for line in lines.iter().rev() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -264,15 +280,6 @@ pub(super) fn model_from_lines(lines: &[String]) -> Option<String> {
         }
         if let Some(model) = read_command_model(&entry) {
             return Some(model);
-        }
-    }
-    // Pass 2: latest assistant message.model from the main thread (skip sidechains)
-    for line in lines.iter().rev() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if is_sidechain_entry(&entry) {
-            continue;
         }
         if entry.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -305,6 +312,7 @@ pub(super) fn read_tail_lines(path: &Path, max_bytes: u64) -> Option<Vec<String>
     let mut buf = vec![0; len as usize];
     file.read_exact(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
+    let text = text.trim_start_matches('\u{feff}');
     let mut lines = text
         .lines()
         .filter(|line| !line.is_empty())
@@ -420,7 +428,8 @@ bug"}),
             assert!(!activity.to_string().contains("CONFIDENTIAL-CANARY"));
         }
 
-        // Real command output keeps priority and supports custom model IDs.
+        // Real command output supports custom model IDs, but only when it is
+        // newer than the latest assistant turn.
         for content in [
             json!("<local-command-stdout>Set model to custom-model-v2</local-command-stdout>"),
             json!([{"type": "text", "text": "<local-command-stdout>Set model to custom-model-v2</local-command-stdout>"}]),
@@ -429,7 +438,33 @@ bug"}),
             fs::write(&path, format!("{command}\n{metadata}\n")).unwrap();
             let model = read_session_tail(&path);
             fs::remove_file(&path).unwrap();
+            assert_eq!(model.as_deref(), Some("Claude Sonnet 5"));
+            fs::write(&path, format!("{metadata}\n{command}\n")).unwrap();
+            let model = read_session_tail(&path);
+            fs::remove_file(&path).unwrap();
             assert_eq!(model.as_deref(), Some("custom-model-v2"));
         }
+    }
+
+    #[test]
+    fn finds_the_folder_after_a_long_first_prompt() {
+        let path = std::env::temp_dir().join(format!("claude-rpc-cwd-{}.jsonl", now_ms()));
+        let prompt = json!({"message": {"content": "x".repeat(40_000)}, "cwd": "D:/work/app"});
+        fs::write(&path, format!("{{\"type\":\"mode\"}}\n{prompt}\n")).unwrap();
+        assert_eq!(read_session_cwd(&path).as_deref(), Some("D:/work/app"));
+        fs::write(&path, "{\"type\":\"mode\"}\n").unwrap();
+        assert_eq!(read_session_cwd(&path), None);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_model_command_older_than_the_last_turn_does_not_win() {
+        let turn = |model: &str| json!({"type": "assistant", "message": {"model": model}});
+        let command = json!({"type": "user", "message": {"role": "user", "content":
+            "<local-command-stdout>Set model to custom-model-v2</local-command-stdout>"}});
+        let lines = [command.clone(), turn("claude-sonnet-5")].map(|entry| entry.to_string());
+        assert_eq!(model_from_lines(&lines).as_deref(), Some("Claude Sonnet 5"));
+        let lines = [turn("claude-sonnet-5"), command].map(|entry| entry.to_string());
+        assert_eq!(model_from_lines(&lines).as_deref(), Some("custom-model-v2"));
     }
 }

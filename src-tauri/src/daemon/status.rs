@@ -103,6 +103,42 @@ pub(super) fn write_status(path: &Path, value: &Value) -> bool {
     fs::write(&tmp, value.to_string()).is_ok() && fs::rename(tmp, path).is_ok()
 }
 
+// Credentials hold OAuth tokens: the temp file is created exclusively in the same
+// folder (mode 0600 on Unix, then the original mode) and removed on any failure.
+pub(super) fn write_credentials(path: &Path, value: &Value) -> bool {
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    // Versions up to 4.1.1 could leave tokens in this one.
+    let _ = fs::remove_file(path.with_extension("txt.tmp"));
+    let written =
+        write_temp_credentials(&tmp, path, value).is_ok() && fs::rename(&tmp, path).is_ok();
+    if !written {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn write_temp_credentials(tmp: &Path, original: &Path, value: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp)?;
+    file.write_all(value.to_string().as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(original) {
+        let _ = file.set_permissions(meta.permissions());
+    }
+    #[cfg(not(unix))]
+    let _ = original;
+    Ok(())
+}
+
 pub(super) fn clear_status(path: &Path) {
     let _ = fs::remove_file(path);
 }
@@ -110,6 +146,36 @@ pub(super) fn clear_status(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_credentials_without_leaving_a_temp_file() {
+        let dir = std::env::temp_dir().join(format!("claude-rpc-status-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        let value = json!({
+            "claudeAiOauth": {"accessToken": "fake-access", "refreshToken": "fake-refresh"},
+            "mcpOAuth": {"server": {}}
+        });
+        // Left behind by an earlier version.
+        fs::write(dir.join(".credentials.txt.tmp"), "{}").unwrap();
+        assert!(write_credentials(&path, &value));
+        let read: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(read, value);
+        assert!(!dir.join(".credentials.json.tmp").exists());
+        assert!(!dir.join(".credentials.txt.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_credentials_write_removes_its_temp_file() {
+        let dir = std::env::temp_dir().join(format!("claude-rpc-status-fail-{}", now_ms()));
+        // A folder where the file should be: the rename cannot replace it.
+        fs::create_dir_all(dir.join(".credentials.json")).unwrap();
+        let value = json!({"claudeAiOauth": {"accessToken": "fake-access"}});
+        assert!(!write_credentials(&dir.join(".credentials.json"), &value));
+        assert!(!dir.join(".credentials.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn builds_status_lines() {

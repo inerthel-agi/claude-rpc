@@ -85,6 +85,15 @@ fn is_windows_apps(dir: &Path) -> bool {
         .ends_with("\\microsoft\\windowsapps")
 }
 
+// wt.exe splits its command line on ';', and cmd.exe reads & | < > ^ % and "
+// in the path it runs even inside quotes. Such a path skips Windows Terminal;
+// the plain console branch quotes it for cmd.
+#[cfg(any(windows, test))]
+fn has_cmd_syntax(path: &Path) -> bool {
+    path.to_string_lossy()
+        .contains(['&', '|', '<', '>', '^', '%', '"', ';'])
+}
+
 // Session variables set by Claude Code / Claude Desktop for their children
 // (CLAUDECODE, CLAUDE_CODE_CHILD_SESSION, CLAUDE_CODE_SESSION_ID, CLAUDE_PID,
 // ANTHROPIC_BASE_URL…). `name` is upper-case.
@@ -160,8 +169,7 @@ mod platform {
                     .join("wt.exe")
             })
             .filter(|path| path.is_file())
-            // wt.exe splits its command line on ';'.
-            .filter(|_| !claude.to_string_lossy().contains(';'))
+            .filter(|_| !super::has_cmd_syntax(claude))
             .filter(|_| {
                 home.as_ref()
                     .is_none_or(|home| !home.to_string_lossy().contains(';'))
@@ -338,6 +346,18 @@ mod tests {
             Some(Desktop::Exe(classic.join("claude.exe")))
         );
         let _ = fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn paths_with_cmd_syntax_skip_windows_terminal() {
+        assert!(has_cmd_syntax(Path::new(
+            r"C:\Users\a&b\.local\bin\claude.exe"
+        )));
+        assert!(has_cmd_syntax(Path::new(r"C:\x;y\claude.exe")));
+        assert!(has_cmd_syntax(Path::new(r"C:\50%\claude.exe")));
+        assert!(!has_cmd_syntax(Path::new(
+            r"C:\Users\Zoë Dupont\.local\bin\claude.exe"
+        )));
     }
 
     #[test]

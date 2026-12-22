@@ -14,6 +14,6 @@
     "anthropic"
   ],
   "author": "inerthel-agi",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "type": "commonjs"
 }

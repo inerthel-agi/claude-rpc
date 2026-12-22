@@ -704,7 +704,7 @@ component PresencePage inherits VerticalLayout {
                 ["{model}", "{effort}", "{plan}", "{provider}", "{limits}", "{client}"],
                 ["{limit5h}", "{limitWeekly}", "{limitFable}", "{reset5h}", "{resetWeekly}"],
                 ["{sessions}", "{project}", "{session}", "{branch}", "{mode}"],
-            ]: HorizontalLayout {
+            ]: FlexboxLayout {
                 spacing: 4px;
                 alignment: start;
                 for token in line: Token {
@@ -1128,12 +1128,13 @@ component GeneralPage inherits VerticalLayout {
             for line in [
                 [{ key: "classic", text: L.t("Classic", "Classique") }, { key: "bento", text: "Discord Bento" }, { key: "tui", text: "Claude Code TUI" }],
                 [{ key: "split", text: "Split Studio" }, { key: "mica", text: "Fluent Mica" }, { key: "orbit", text: "Orbit" }],
-            ]: HorizontalLayout {
+            ]: FlexboxLayout {
                 spacing: 6px;
                 alignment: start;
                 for style in line: Chip {
                     text: style.text;
                     toggle: false;
+                    marked: true;
                     checked: Theme.design == style.key;
                     clicked => {
                         App.set-design(style.key);
@@ -1178,13 +1179,16 @@ component GeneralPage inherits VerticalLayout {
             divider: false;
             title: L.t("Show in the tray menu", "Afficher dans le menu");
             hint: L.t("Settings and Quit always stay.", "Réglages et Quitter restent toujours affichés.");
-            for line[r] in root.sections: HorizontalLayout {
+            for line[r] in root.sections: FlexboxLayout {
                 spacing: 6px;
                 alignment: start;
                 for name[c] in line: Chip {
                     text: name;
                     // Drawn from the model: main.rs flips the entry and sends it back.
                     toggle: false;
+                    marked: true;
+                    // The 24-hour chart sits inside the 5-hour session block: off without it.
+                    enabled: r * 3 + c != 2 || App.tray-shown[1];
                     checked: App.tray-shown[r * 3 + c];
                     clicked => {
                         App.toggle-tray(r * 3 + c);
@@ -1267,6 +1271,8 @@ component LinkItem inherits Rectangle {
         root.clicked();
     }
     animate background { duration: Theme.fast; }
+    border-width: press.focused ? 1px : 0;
+    border-color: Theme.text;
     if root.divider: Rectangle {
         y: 0;
         height: Theme.divider;
@@ -1544,6 +1550,7 @@ export component SettingsWindow inherits Window {
                                         text: App.client-label;
                                         color: Theme.muted;
                                         font-size: 12.5px;
+                                        overflow: elide;
                                     }
                                 }
                             }
@@ -1709,6 +1716,7 @@ export component SettingsWindow inherits Window {
                     Flickable {
                         x: 1px;
                         width: parent.width - 1px;
+                        content-width: self.width;
                         VerticalLayout {
                             padding: 16px;
                             padding-top: 22px;
@@ -1946,6 +1954,8 @@ export component TrayPanel inherits Window {
     default-font-weight: Theme.weight;
     forward-focus: keys;
     keys := FocusScope {
+        width: root.width;
+        height: root.height;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.dismiss();
@@ -1953,283 +1963,351 @@ export component TrayPanel inherits Window {
             }
             return reject;
         }
-        content := VerticalLayout {
-            padding: 6px;
-            alignment: start;
-            Reveal {
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 8px;
-                    padding-bottom: 10px;
-                    spacing: 10px;
-                    Image {
-                        width: 30px;
-                        height: 30px;
-                        source: @image-url("logo-small.png");
-                    }
+        scroll := Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            // Shorter than its content: the panel scrolls (panel.rs clamps the window height).
+            content := VerticalLayout {
+                width: parent.width;
+                padding: 6px;
+                alignment: start;
+                Reveal {
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 8px;
+                        padding-bottom: 10px;
+                        spacing: 10px;
+                        Image {
+                            width: 30px;
+                            height: 30px;
+                            source: @image-url("logo-small.png");
+                        }
 
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "Claude RPC";
-                                color: Theme.text;
-                                font-size: 14px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Claude RPC";
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
 
-                            Rectangle {
-                                height: 20px;
-                                width: pill.preferred-width;
-                                border-radius: 10px;
-                                background: root.client-on ? Theme.ok.with-alpha(0.14) : Theme.hover;
-                                pill := HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 5px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 6px;
-                                            height: 6px;
-                                            border-radius: 3px;
-                                            background: root.client-on ? Theme.ok : Theme.muted;
+                                Rectangle {
+                                    height: 20px;
+                                    width: pill.preferred-width;
+                                    border-radius: 10px;
+                                    background: root.client-on ? Theme.ok.with-alpha(0.14) : Theme.hover;
+                                    pill := HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 5px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 6px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: root.client-on ? Theme.ok : Theme.muted;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.client-label;
+                                            color: root.client-on ? Theme.ok : Theme.muted;
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
                                         }
                                     }
-
-                                    Text {
-                                        text: root.client-label;
-                                        color: root.client-on ? Theme.ok : Theme.muted;
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        vertical-alignment: center;
-                                    }
                                 }
                             }
-                        }
 
-                        Text {
-                            text: root.model-line;
-                            color: Theme.muted;
-                            font-size: 12.5px;
-                            overflow: elide;
-                        }
-
-                        if root.show[0] && root.session-line != "": Text {
-                            text: root.session-line;
-                            color: Theme.muted;
-                            font-size: 12.5px;
-                            overflow: elide;
-                        }
-                    }
-                }
-
-                if root.show[1] || root.show[3] || root.show[4]: VerticalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 2px;
-                    padding-bottom: 8px;
-                    spacing: 10px;
-                    if root.show[1] && root.has-hero: VerticalLayout {
-                        spacing: 8px;
-                        HorizontalLayout {
                             Text {
-                                text: root.hero.name;
-                                color: Theme.muted;
-                                font-size: 13px;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-
-                            if root.plan != "": PlanPill {
-                                text: root.plan;
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-                            Text {
-                                text: root.hero.figure;
-                                color: Theme.text;
-                                font-size: 27px;
-                                font-weight: 600;
-                            }
-
-                            VerticalLayout {
-                                alignment: end;
-                                padding-bottom: 5px;
-                                Text {
-                                    text: L.t("used", "utilisés");
-                                    color: Theme.muted;
-                                    font-size: 13px;
-                                }
-                            }
-                        }
-
-                        Meter {
-                            big: true;
-                            percent: root.hero.percent;
-                            level: root.hero.level;
-                            label: root.hero.name;
-                            value: root.hero.figure;
-                        }
-
-                        if root.hero.reset-in != "": HorizontalLayout {
-                            Text {
-                                text: root.hero.reset-in;
+                                text: root.model-line;
                                 color: Theme.muted;
                                 font-size: 12.5px;
-                                horizontal-stretch: 1;
                                 overflow: elide;
                             }
 
-                            Text {
-                                text: root.hero.reset-at;
+                            if root.show[0] && root.session-line != "": Text {
+                                text: root.session-line;
                                 color: Theme.muted;
                                 font-size: 12.5px;
+                                overflow: elide;
                             }
                         }
-                        if root.alert != "": Rectangle {
-                            border-radius: 8px;
-                            background: (root.alert-level == 2 ? Theme.danger : Theme.warn).with-alpha(0.14);
+                    }
+
+                    if root.show[1] || root.show[3] || root.show[4]: VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 2px;
+                        padding-bottom: 8px;
+                        spacing: 10px;
+                        if root.show[1] && root.has-hero: VerticalLayout {
+                            spacing: 8px;
                             HorizontalLayout {
-                                padding: 7px;
-                                padding-left: 10px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Icon {
-                                        commands: "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z";
-                                        size: 14px;
-                                        tint: root.alert-level == 2 ? Theme.danger : Theme.warn;
-                                        stroke-width: 1.8px;
-                                    }
+                                Text {
+                                    text: root.hero.name;
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
                                 }
 
+                                if root.plan != "": PlanPill {
+                                    text: root.plan;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
                                 Text {
-                                    text: root.alert;
+                                    text: root.hero.figure;
                                     color: Theme.text;
-                                    font-size: 13px;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        if root.show[2] && root.spark-line != "": VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                Text {
-                                    text: L.t("Last 24 h", "24 dernières heures");
-                                    color: Theme.muted;
-                                    font-size: 12.5px;
-                                    horizontal-stretch: 1;
-                                }
-
-                                Text {
-                                    text: root.spark-peak;
-                                    color: Theme.muted;
-                                    font-size: 12.5px;
-                                }
-                            }
-
-                            Spark {
-                                height: 34px;
-                                line: root.spark-line;
-                                area: root.spark-area;
-                            }
-                        }
-                    }
-                    if root.show[1] && !root.has-hero: Text {
-                        text: L.t("Usage appears once Claude reports it.", "L’usage s’affiche dès que Claude le transmet.");
-                        color: Theme.muted;
-                        font-size: 13.5px;
-                        wrap: word-wrap;
-                    }
-                    if root.show[3] && root.limits.length > 0: HorizontalLayout {
-                        spacing: 14px;
-                        for limit in root.limits: VerticalLayout {
-                            // The rows share the width equally, whatever their text.
-                            min-width: 0;
-                            preferred-width: 0;
-                            horizontal-stretch: 1;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                Text {
-                                    text: limit.name;
-                                    color: Theme.muted;
-                                    font-size: 13px;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
-
-                                Text {
-                                    text: limit.figure;
-                                    color: limit.level == 3 ? Theme.muted : Theme.text;
-                                    font-size: 13px;
+                                    font-size: 27px;
                                     font-weight: 600;
+                                }
+
+                                VerticalLayout {
+                                    alignment: end;
+                                    padding-bottom: 5px;
+                                    Text {
+                                        text: L.t("used", "utilisés");
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                    }
                                 }
                             }
 
                             Meter {
-                                percent: limit.percent;
-                                level: limit.level;
-                                label: limit.name;
-                                value: limit.figure;
+                                big: true;
+                                percent: root.hero.percent;
+                                level: root.hero.level;
+                                label: root.hero.name;
+                                value: root.hero.figure;
                             }
 
-                            if limit.reset-at != "": Text {
-                                text: limit.reset-at;
-                                color: Theme.muted;
-                                font-size: 12px;
-                                overflow: elide;
+                            if root.hero.reset-in != "": HorizontalLayout {
+                                Text {
+                                    text: root.hero.reset-in;
+                                    color: Theme.muted;
+                                    font-size: 12.5px;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.hero.reset-at;
+                                    color: Theme.muted;
+                                    font-size: 12.5px;
+                                }
+                            }
+                            if root.alert != "": Rectangle {
+                                border-radius: 8px;
+                                background: (root.alert-level == 2 ? Theme.danger : Theme.warn).with-alpha(0.14);
+                                HorizontalLayout {
+                                    padding: 7px;
+                                    padding-left: 10px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Icon {
+                                            commands: "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z";
+                                            size: 14px;
+                                            tint: root.alert-level == 2 ? Theme.danger : Theme.warn;
+                                            stroke-width: 1.8px;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.alert;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                            if root.show[2] && root.spark-line != "": VerticalLayout {
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    Text {
+                                        text: L.t("Last 24 h", "24 dernières heures");
+                                        color: Theme.muted;
+                                        font-size: 12.5px;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.spark-peak;
+                                        color: Theme.muted;
+                                        font-size: 12.5px;
+                                    }
+                                }
+
+                                Spark {
+                                    height: 34px;
+                                    line: root.spark-line;
+                                    area: root.spark-area;
+                                }
                             }
                         }
-                    }
-                    if root.show[4] && root.credits != "": VerticalLayout {
-                        spacing: 6px;
-                        HorizontalLayout {
-                            Text {
-                                text: L.t("Usage credits", "Crédits d’usage");
-                                color: Theme.muted;
-                                font-size: 13px;
+                        if root.show[1] && !root.has-hero: Text {
+                            text: L.t("Usage appears once Claude reports it.", "L’usage s’affiche dès que Claude le transmet.");
+                            color: Theme.muted;
+                            font-size: 13.5px;
+                            wrap: word-wrap;
+                        }
+                        if root.show[3] && root.limits.length > 0: HorizontalLayout {
+                            spacing: 14px;
+                            for limit in root.limits: VerticalLayout {
+                                // The rows share the width equally, whatever their text.
+                                min-width: 0;
+                                preferred-width: 0;
                                 horizontal-stretch: 1;
-                            }
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    Text {
+                                        text: limit.name;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
 
-                            Text {
-                                text: root.credits;
-                                color: Theme.text;
-                                font-size: 13px;
-                                font-weight: 600;
+                                    Text {
+                                        text: limit.figure;
+                                        color: limit.level == 3 ? Theme.muted : Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                    }
+                                }
+
+                                Meter {
+                                    percent: limit.percent;
+                                    level: limit.level;
+                                    label: limit.name;
+                                    value: limit.figure;
+                                }
+
+                                if limit.reset-at != "": Text {
+                                    text: limit.reset-at;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
                             }
                         }
+                        if root.show[4] && root.credits != "": VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                Text {
+                                    text: L.t("Usage credits", "Crédits d’usage");
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                    horizontal-stretch: 1;
+                                }
 
-                        if root.credits-percent >= 0: Meter {
-                            percent: root.credits-percent;
-                            level: root.credits-level;
-                            label: L.t("Usage credits", "Crédits d’usage");
-                            value: root.credits;
+                                Text {
+                                    text: root.credits;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                            }
+
+                            if root.credits-percent >= 0: Meter {
+                                percent: root.credits-percent;
+                                level: root.credits-level;
+                                label: L.t("Usage credits", "Crédits d’usage");
+                                value: root.credits;
+                            }
                         }
                     }
-                }
-                Separator { }
+                    Separator { }
 
-                if root.show[5]: VerticalLayout {
-                    HorizontalLayout {
+                    if root.show[5]: VerticalLayout {
+                        HorizontalLayout {
+                            height: 40px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    commands: "M7 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM15 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z";
+                                    tint: root.paused ? Theme.accent : Theme.muted;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: L.t("Pause Discord presence", "Pause sur Discord");
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    overflow: elide;
+                                }
+
+                                if root.paused: Text {
+                                    text: root.pause-state;
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    label: L.t("Pause Discord presence", "Pause sur Discord");
+                                    // Drawn from the saved state: panel.rs answers the click.
+                                    passive: true;
+                                    checked: root.paused;
+                                    toggled => {
+                                        root.toggle-pause();
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 35px;
+                            padding-bottom: 6px;
+                            spacing: 4px;
+                            alignment: start;
+                            for option in [
+                                { text: "30 min", value: "30" },
+                                { text: "1 h", value: "60" },
+                                { text: L.t("Tomorrow", "Demain"), value: "tomorrow" },
+                            ]: Chip {
+                                toggle: false;
+                                text: option.text;
+                                clicked => {
+                                    root.pause(option.value);
+                                }
+                            }
+                        }
+                    }
+                    if root.show[6]: HorizontalLayout {
                         height: 40px;
                         padding-left: 10px;
-                        padding-right: 10px;
+                        padding-right: 8px;
                         spacing: 10px;
                         VerticalLayout {
                             alignment: center;
                             Icon {
-                                commands: "M7 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM15 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z";
-                                tint: root.paused ? Theme.accent : Theme.muted;
+                                commands: "M22 12h-4l-3 9L9 3l-3 9H2";
                             }
                         }
 
@@ -2237,188 +2315,128 @@ export component TrayPanel inherits Window {
                             alignment: center;
                             horizontal-stretch: 1;
                             Text {
-                                text: L.t("Pause Discord presence", "Pause sur Discord");
+                                text: L.t("Activity", "Activité");
                                 color: Theme.text;
                                 font-size: 14px;
-                                overflow: elide;
                             }
 
-                            if root.paused: Text {
-                                text: root.pause-state;
-                                color: Theme.accent;
+                            Text {
+                                text: root.mode == "watching" ? L.t("Watching", "Regarde") : root.mode == "listening" ? L.t("Listening", "Écoute") : root.mode == "competing" ? L.t("Competing", "Compétition") : L.t("Playing", "Joue");
+                                color: Theme.muted;
                                 font-size: 12px;
                             }
                         }
 
-                        VerticalLayout {
-                            alignment: center;
-                            Toggle {
-                                label: L.t("Pause Discord presence", "Pause sur Discord");
-                                // Drawn from the saved state: panel.rs answers the click.
-                                passive: true;
-                                checked: root.paused;
-                                toggled => {
-                                    root.toggle-pause();
-                                }
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 35px;
-                        padding-bottom: 6px;
-                        spacing: 4px;
-                        alignment: start;
-                        for option in [
-                            { text: "30 min", value: "30" },
-                            { text: "1 h", value: "60" },
-                            { text: L.t("Tomorrow", "Demain"), value: "tomorrow" },
-                        ]: Chip {
-                            toggle: false;
-                            text: option.text;
-                            clicked => {
-                                root.pause(option.value);
-                            }
-                        }
-                    }
-                }
-                if root.show[6]: HorizontalLayout {
-                    height: 40px;
-                    padding-left: 10px;
-                    padding-right: 8px;
-                    spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        Icon {
-                            commands: "M22 12h-4l-3 9L9 3l-3 9H2";
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        Text {
-                            text: L.t("Activity", "Activité");
-                            color: Theme.text;
-                            font-size: 14px;
-                        }
-
-                        Text {
-                            text: root.mode == "watching" ? L.t("Watching", "Regarde") : root.mode == "listening" ? L.t("Listening", "Écoute") : root.mode == "competing" ? L.t("Competing", "Compétition") : L.t("Playing", "Joue");
-                            color: Theme.muted;
-                            font-size: 12px;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 2px;
-                        for item in [
-                            { key: "playing", label: L.t("Playing", "Joue"), icon: "M6 11h4M8 9v4M15 12h.01M18 10h.01M17.32 5H6.68a4 4 0 0 0-3.978 3.59C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258A4 4 0 0 0 17.32 5z" },
-                            { key: "watching", label: L.t("Watching", "Regarde"), icon: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0" },
-                            { key: "listening", label: L.t("Listening", "Écoute"), icon: "M3 18v-6a9 9 0 0 1 18 0v6M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" },
-                            { key: "competing", label: L.t("Competing", "Compétition"), icon: "M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22M18 2H6v7a6 6 0 0 0 12 0V2Z" },
-                        ]: VerticalLayout {
-                            alignment: center;
-                            ModeIcon {
-                                icon: item.icon;
-                                label: item.label;
-                                checked: root.mode == item.key;
-                                clicked => {
-                                    root.set-mode(item.key);
-                                }
-                            }
-                        }
-                    }
-                }
-                if root.show[5] || root.show[6]: Separator { }
-                if root.show[7]: PanelItem {
-                    text: root.desktop-installed ? L.t("Open Claude Desktop", "Ouvrir Claude Desktop") : L.t("Download Claude Desktop", "Télécharger Claude Desktop");
-                    external: !root.desktop-installed;
-                    icon: "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 21h8M12 17v4";
-                    clicked => {
-                        root.open-desktop();
-                    }
-                }
-                if root.show[8]: PanelItem {
-                    text: root.code-installed ? L.t("Launch Claude Code", "Lancer Claude Code") : L.t("Install Claude Code", "Installer Claude Code");
-                    external: !root.code-installed;
-                    icon: "M4 17l6-6-6-6M12 19h8";
-                    clicked => {
-                        root.open-code();
-                    }
-                }
-                PanelItem {
-                    text: L.t("Settings…", "Réglages…");
-                    icon: "M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
-                    clicked => {
-                        root.open-settings();
-                    }
-                }
-
-                if root.show[9]: PanelItem {
-                    text: root.update-label;
-                    accent: root.update-ready;
-                    external: root.update-ready;
-                    icon: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3";
-                    clicked => {
-                        root.update();
-                    }
-                }
-                PanelItem {
-                    text: L.t("Quit", "Quitter");
-                    icon: "M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10";
-                    danger: true;
-                    clicked => {
-                        root.quit();
-                    }
-                }
-
-                if root.show[10]: VerticalLayout {
-                    padding-top: 4px;
-                    Rectangle {
-                        border-radius: 10px;
-                        background: Theme.hover;
                         HorizontalLayout {
-                            padding: 8px;
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 8px;
-                            VerticalLayout {
+                            spacing: 2px;
+                            for item in [
+                                { key: "playing", label: L.t("Playing", "Joue"), icon: "M6 11h4M8 9v4M15 12h.01M18 10h.01M17.32 5H6.68a4 4 0 0 0-3.978 3.59C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258A4 4 0 0 0 17.32 5z" },
+                                { key: "watching", label: L.t("Watching", "Regarde"), icon: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0" },
+                                { key: "listening", label: L.t("Listening", "Écoute"), icon: "M3 18v-6a9 9 0 0 1 18 0v6M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" },
+                                { key: "competing", label: L.t("Competing", "Compétition"), icon: "M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22M18 2H6v7a6 6 0 0 0 12 0V2Z" },
+                            ]: VerticalLayout {
                                 alignment: center;
-                                Path {
-                                    width: 16px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    fill: root.discord-user != "" ? Theme.discord : Theme.muted;
-                                    commands: "M20.3 4.4A19.8 19.8 0 0 0 15.4 3l-.6 1.3a18.4 18.4 0 0 0-5.6 0L8.6 3a19.7 19.7 0 0 0-4.9 1.5C.6 9.1-.3 13.6.1 18.1a19.9 19.9 0 0 0 6 3l1.3-2.1-2-1 .5-.4a14.2 14.2 0 0 0 12.2 0l.5.4-2 1 1.3 2.1a19.8 19.8 0 0 0 6-3c.5-5.2-.9-9.7-3.6-13.7zM8 15.3c-1.2 0-2.2-1.1-2.2-2.4S6.8 10.5 8 10.5s2.2 1.1 2.2 2.4-1 2.4-2.2 2.4zm8 0c-1.2 0-2.2-1.1-2.2-2.4s1-2.4 2.2-2.4 2.2 1.1 2.2 2.4-1 2.4-2.2 2.4z";
+                                ModeIcon {
+                                    icon: item.icon;
+                                    label: item.label;
+                                    checked: root.mode == item.key;
+                                    clicked => {
+                                        root.set-mode(item.key);
+                                    }
                                 }
                             }
+                        }
+                    }
+                    if root.show[5] || root.show[6]: Separator { }
+                    if root.show[7]: PanelItem {
+                        text: root.desktop-installed ? L.t("Open Claude Desktop", "Ouvrir Claude Desktop") : L.t("Download Claude Desktop", "Télécharger Claude Desktop");
+                        external: !root.desktop-installed;
+                        icon: "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 21h8M12 17v4";
+                        clicked => {
+                            root.open-desktop();
+                        }
+                    }
+                    if root.show[8]: PanelItem {
+                        text: root.code-installed ? L.t("Launch Claude Code", "Lancer Claude Code") : L.t("Install Claude Code", "Installer Claude Code");
+                        external: !root.code-installed;
+                        icon: "M4 17l6-6-6-6M12 19h8";
+                        clicked => {
+                            root.open-code();
+                        }
+                    }
+                    PanelItem {
+                        text: L.t("Settings…", "Réglages…");
+                        icon: "M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+                        clicked => {
+                            root.open-settings();
+                        }
+                    }
 
+                    if root.show[9]: PanelItem {
+                        text: root.update-label;
+                        accent: root.update-ready;
+                        external: root.update-ready;
+                        icon: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3";
+                        clicked => {
+                            root.update();
+                        }
+                    }
+                    PanelItem {
+                        text: L.t("Quit", "Quitter");
+                        icon: "M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10";
+                        danger: true;
+                        clicked => {
+                            root.quit();
+                        }
+                    }
+
+                    if root.show[10]: VerticalLayout {
+                        padding-top: 4px;
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Theme.hover;
                             HorizontalLayout {
-                                horizontal-stretch: 1;
-                                Text {
-                                    text: root.discord-pre;
-                                    color: Theme.muted;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
+                                padding: 8px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Path {
+                                        width: 16px;
+                                        height: 16px;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        fill: root.discord-user != "" ? Theme.discord : Theme.muted;
+                                        commands: "M20.3 4.4A19.8 19.8 0 0 0 15.4 3l-.6 1.3a18.4 18.4 0 0 0-5.6 0L8.6 3a19.7 19.7 0 0 0-4.9 1.5C.6 9.1-.3 13.6.1 18.1a19.9 19.9 0 0 0 6 3l1.3-2.1-2-1 .5-.4a14.2 14.2 0 0 0 12.2 0l.5.4-2 1 1.3 2.1a19.8 19.8 0 0 0 6-3c.5-5.2-.9-9.7-3.6-13.7zM8 15.3c-1.2 0-2.2-1.1-2.2-2.4S6.8 10.5 8 10.5s2.2 1.1 2.2 2.4-1 2.4-2.2 2.4zm8 0c-1.2 0-2.2-1.1-2.2-2.4s1-2.4 2.2-2.4 2.2 1.1 2.2 2.4-1 2.4-2.2 2.4z";
+                                    }
                                 }
 
-                                Text {
-                                    text: root.discord-user;
-                                    color: Theme.text;
-                                    font-size: 13px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-
-                                Text {
-                                    text: root.discord-post;
-                                    color: Theme.muted;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
+                                HorizontalLayout {
                                     horizontal-stretch: 1;
-                                    overflow: elide;
+                                    Text {
+                                        text: root.discord-pre;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: root.discord-user;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: root.discord-post;
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }

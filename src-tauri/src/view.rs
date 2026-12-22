@@ -110,24 +110,22 @@ pub(crate) fn discord_user(status: &Value) -> String {
 
 // ---------- Time ----------
 
-/// Local time minus UTC. Read once: a DST change is picked up at the next start.
+/// Local time minus UTC, read now. Not cached: a DST change must show up at
+/// the next refresh. shortcut: this is the offset of the current moment, so a
+/// time far away across a DST change can be off by an hour.
 pub(crate) fn local_offset_ms() -> i64 {
     use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
-        let minutes = |hour: u16, minute: u16| hour as i64 * 60 + minute as i64;
-        let day_shift =
-            match (local.wYear, local.wMonth, local.wDay).cmp(&(utc.wYear, utc.wMonth, utc.wDay)) {
-                std::cmp::Ordering::Greater => 1440,
-                std::cmp::Ordering::Less => -1440,
-                std::cmp::Ordering::Equal => 0,
-            };
-        let offset =
-            minutes(local.wHour, local.wMinute) - minutes(utc.wHour, utc.wMinute) + day_shift;
-        // The two clocks are read a moment apart; real offsets are multiples of 15 minutes.
-        (offset as f64 / 15.0).round() as i64 * 15 * 60_000
-    })
+    let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    let minutes = |hour: u16, minute: u16| hour as i64 * 60 + minute as i64;
+    let day_shift =
+        match (local.wYear, local.wMonth, local.wDay).cmp(&(utc.wYear, utc.wMonth, utc.wDay)) {
+            std::cmp::Ordering::Greater => 1440,
+            std::cmp::Ordering::Less => -1440,
+            std::cmp::Ordering::Equal => 0,
+        };
+    let offset = minutes(local.wHour, local.wMinute) - minutes(utc.wHour, utc.wMinute) + day_shift;
+    // The two clocks are read a moment apart; real offsets are multiples of 15 minutes.
+    (offset as f64 / 15.0).round() as i64 * 15 * 60_000
 }
 
 /// "21:14" in local time.
@@ -217,8 +215,9 @@ fn relative_minutes(reset: &str) -> Option<u64> {
             number = digits.parse().ok();
         }
         let scale = match unit {
+            _ if unit.starts_with('d') => 1440,
             _ if unit.starts_with('h') => 60,
-            _ if unit.starts_with("min") => 1,
+            _ if unit.starts_with("min") || unit == "m" => 1,
             _ => continue,
         };
         total += number.take()? * scale;
@@ -571,7 +570,8 @@ fn preview(
     } else if config.dnd {
         tr(french, "Do Not Disturb is on", "Ne pas déranger est activé")
     } else if config.pause_until_ms > now {
-        let time = local_clock(config.pause_until_ms, offset_ms);
+        // With the day: "Tomorrow" pauses end at midnight of the next day.
+        let time = clock_or_day(config.pause_until_ms, now, offset_ms, french);
         if french {
             format!("En pause jusqu’à {time}")
         } else {
@@ -581,6 +581,12 @@ fn preview(
         match text(status, "hiddenReason") {
             "private" => tr(french, "Private project", "Projet privé"),
             "chat" => tr(french, "Chat tab is hidden", "Onglet Chat masqué"),
+            // Right after Do Not Disturb is turned off the status file is one tick behind.
+            _ if header.is_empty() && client(status, french).0 => tr(
+                french,
+                "Waiting for the next update",
+                "En attente de la prochaine mise à jour",
+            ),
             _ if header.is_empty() => tr(french, "Claude is not running", "Claude n’est pas lancé"),
             _ => String::new(),
         }
@@ -997,6 +1003,34 @@ mod tests {
         assert_eq!(duration(45, true), "45 min");
         assert_eq!(duration(125, true), "2 h 05");
         assert_eq!(next_midnight(NOON, 3_600_000), NOON + 11 * 3_600_000);
+        // Days and minutes count too: "in 2 days 4 hr" used to lose the days.
+        assert_eq!(relative_minutes("in 2 days 4 hr"), Some(2 * 1440 + 240));
+        assert_eq!(relative_minutes("in 1 day"), Some(1440));
+        assert_eq!(relative_minutes("in 5 m"), Some(5));
+        assert_eq!(relative_minutes("in 3 min"), Some(3));
+    }
+
+    #[test]
+    fn preview_names_the_day_of_a_pause_and_waits_after_dnd() {
+        // Pause until midnight of the next day (2026-11-24, a Tuesday, in UTC).
+        let config = ClaudeConfig {
+            pause_until_ms: NOON + 12 * 3_600_000,
+            ..ClaudeConfig::default()
+        };
+        let view = StatusView::new(&status(), &config, false, 500.0, NOON, 0, false);
+        assert_eq!(view.preview.primary, "Paused until Tue 00:00");
+        // DND just turned off: the status file still has no preview header.
+        let stale = json!({ "claudeLine": "Claude: Desktop (Code)" });
+        let view = StatusView::new(
+            &stale,
+            &ClaudeConfig::default(),
+            false,
+            500.0,
+            NOON,
+            0,
+            false,
+        );
+        assert_eq!(view.preview.primary, "Waiting for the next update");
     }
 
     #[test]

@@ -96,6 +96,9 @@ pub(super) fn is_desktop_process(process: &ProcessSnapshot) -> bool {
         || exe.contains("anthropicclaude")
         || exe.contains("\\program files\\claude")
         || exe.contains("\\appdata\\local\\anthropic")
+        // Path unreadable: the Desktop binary is "Claude.exe" with a capital C,
+        // the terminal CLI "claude.exe", and the name keeps its on-disk case.
+        || (process.executable_path.is_none() && process.name == "Claude.exe")
 }
 
 pub(super) fn is_code_process(process: &ProcessSnapshot) -> bool {
@@ -124,16 +127,9 @@ pub(super) fn is_code_process(process: &ProcessSnapshot) -> bool {
 // Chrome keeps this helper running even when no Claude Code session is open.
 // Inspect the launch argument, not text passed later as a user prompt.
 fn is_chrome_native_host(command: &str) -> bool {
-    let command = command.trim_start();
-    let args = if let Some(quoted) = command.strip_prefix('"') {
-        quoted.split_once('"').map(|(_, args)| args)
-    } else {
-        command
-            .split_once(char::is_whitespace)
-            .map(|(_, args)| args)
-    };
-    args.and_then(|args| args.split_whitespace().next())
-        .is_some_and(|arg| arg.trim_matches('"') == "--chrome-native-host")
+    split_command_line(command)
+        .get(1)
+        .is_some_and(|arg| arg == "--chrome-native-host")
 }
 
 fn is_background_helper(command: &str) -> bool {
@@ -150,51 +146,87 @@ fn is_background_helper(command: &str) -> bool {
 // Options of a command line, without the program and anything after "--".
 // Quoted prompt text stays one argument, so mentioning a flag in a prompt
 // cannot change how the process is classified.
-fn launch_args(command: &str) -> Vec<&str> {
-    let mut quote = None;
-    let mut escaped = false;
-    command
-        .split(|ch: char| {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if quote == Some(ch) {
-                quote = None;
-            } else if quote.is_none() && matches!(ch, '\'' | '"') {
-                quote = Some(ch);
-            }
-            quote.is_none() && ch.is_whitespace()
-        })
-        .filter(|arg| !arg.is_empty())
+fn launch_args(command: &str) -> Vec<String> {
+    split_command_line(command)
+        .into_iter()
         .skip(1)
-        .map(|arg| arg.trim_matches(['\'', '"']))
-        .take_while(|arg| *arg != "--")
+        .take_while(|arg| arg != "--")
         .collect()
 }
 
-fn has_flag(args: &[&str], flag: &str) -> bool {
-    args.contains(&flag)
+// Splits a command line as CommandLineToArgvW (the C runtime) does, so the
+// options classified here are the ones the process actually sees. Only quotes
+// group text; a single quote is a plain character (C:\Users\O'Connor). A run of
+// backslashes before a quote gives half as many backslashes, and an odd run also
+// makes the quote literal. Two quotes inside a quoted part are one literal quote.
+fn split_command_line(command: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut chars = command.chars().peekable();
+    loop {
+        while chars.next_if(|ch| matches!(ch, ' ' | '\t')).is_some() {}
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while let Some(&ch) = chars.peek() {
+            if ch == '\\' {
+                let mut backslashes = 0;
+                while chars.next_if_eq(&'\\').is_some() {
+                    backslashes += 1;
+                }
+                // Backslashes are plain characters unless a quote follows them.
+                let quoted = chars.peek() == Some(&'"');
+                arg.push_str(&"\\".repeat(if quoted { backslashes / 2 } else { backslashes }));
+                if quoted && backslashes % 2 == 1 {
+                    chars.next();
+                    arg.push('"');
+                }
+                continue;
+            }
+            chars.next();
+            match ch {
+                '"' if in_quotes => {
+                    if chars.next_if_eq(&'"').is_some() {
+                        arg.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                '"' => in_quotes = true,
+                ' ' | '\t' if !in_quotes => break,
+                _ => arg.push(ch),
+            }
+        }
+        args.push(arg);
+    }
+    args
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
 }
 
 // "--name value" or "--name=value".
-fn has_option(args: &[&str], name: &str, value: &str) -> bool {
+fn has_option(args: &[String], name: &str, value: &str) -> bool {
     let joined = format!("{name}={value}");
-    args.iter()
-        .enumerate()
-        .any(|(i, arg)| *arg == joined || (*arg == name && args.get(i + 1) == Some(&value)))
+    args.iter().enumerate().any(|(i, arg)| {
+        arg == &joined || (arg == name && args.get(i + 1).is_some_and(|next| next == value))
+    })
 }
 
 // Claude Desktop's Code tab runs its bundled Claude Code from
 // %APPDATA%\Claude\claude-code\<version>\claude.exe.
+// The Store (MSIX) build keeps the same folder under its package's LocalCache.
 pub(super) fn is_desktop_code_session(process: &ProcessSnapshot) -> bool {
-    process
+    let exe = process
         .executable_path
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase()
-        .replace('\\', "/")
-        .contains("/appdata/roaming/claude/claude-code/")
+        .replace('\\', "/");
+    exe.contains("/appdata/roaming/claude/claude-code/")
+        || exe.contains("/localcache/roaming/claude/claude-code/")
 }
 
 // A Claude Code started by hand in a terminal. Desktop, IDE extensions and SDK
@@ -480,5 +512,87 @@ mod tests {
                 .as_deref(),
             Some("claude.exe")
         );
+    }
+
+    #[test]
+    fn splits_command_lines_like_the_c_runtime() {
+        let split = |command: &str| split_command_line(command);
+        // A single quote is part of the path.
+        assert_eq!(
+            split(r"C:\Users\O'Connor\.local\bin\claude.exe --resume"),
+            [r"C:\Users\O'Connor\.local\bin\claude.exe", "--resume"]
+        );
+        assert_eq!(split(r"\\server\\share a"), [r"\\server\\share", "a"]);
+        // 2n backslashes before a quote close the quoted part: "D:\\" is D:\.
+        assert_eq!(split(r#""D:\\" --resume"#), [r"D:\", "--resume"]);
+        // An odd run escapes the quote: "D:\" keeps the rest of the line in one
+        // argument, as the process itself reads it.
+        assert_eq!(split(r#""D:\" --resume"#), [r#"D:" --resume"#]);
+        assert_eq!(split(r#"claude.exe "D:\""#), ["claude.exe", "D:\""]);
+        // A quote in the middle of an argument joins it.
+        assert_eq!(
+            split(r#"claude.exe --output-format="stream-json" -p hi"#),
+            ["claude.exe", "--output-format=stream-json", "-p", "hi"]
+        );
+        // Two quotes inside a quoted part are one literal quote.
+        assert_eq!(split(r#"x "a""b c""#), ["x", r#"a"b c"#]);
+        assert!(split("   ").is_empty());
+    }
+
+    #[test]
+    fn classifies_quoted_and_mid_argument_options() {
+        let process = |command: &str| ProcessSnapshot {
+            process_id: 1,
+            name: "claude.exe".into(),
+            executable_path: Some(r"C:\Users\O'Connor\.local\bin\claude.exe".into()),
+            command_line: Some(command.into()),
+            creation_date_ms: None,
+        };
+        // The option is recognised whether or not its value is quoted.
+        let worker = process(r#"claude.exe --output-format="stream-json" -p hi"#);
+        assert!(!is_interactive_cli(&worker));
+        let worker = process(r#"claude.exe --no-session-persistence --input-format="stream-json""#);
+        assert!(!is_code_process(&worker));
+        assert!(is_background_helper(
+            r#"claude.exe --no-session-persistence --input-format="stream-json""#
+        ));
+        // A quote in the install path does not hide the options after it.
+        let cli = process(r"C:\Users\O'Connor\.local\bin\claude.exe --resume");
+        assert!(is_interactive_cli(&cli));
+    }
+
+    #[test]
+    fn unreadable_claude_exe_is_not_a_terminal_cli() {
+        let process = |name: &str, exe: Option<&str>| ProcessSnapshot {
+            process_id: 1,
+            name: name.into(),
+            executable_path: exe.map(str::to_string),
+            command_line: None,
+            creation_date_ms: None,
+        };
+        // Claude.exe with its capital C is the Desktop binary.
+        let desktop = process("Claude.exe", None);
+        assert!(is_desktop_process(&desktop));
+        assert!(!is_code_process(&desktop));
+        // A terminal CLI whose path cannot be read stays a CLI.
+        let cli = process("claude.exe", None);
+        assert!(is_code_process(&cli));
+        assert!(is_interactive_cli(&cli));
+    }
+
+    #[test]
+    fn finds_the_desktop_code_session_in_the_store_package() {
+        let store = r"C:\Users\test\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.281\claude.exe";
+        let process = ProcessSnapshot {
+            process_id: 1,
+            name: "claude.exe".into(),
+            executable_path: Some(store.into()),
+            command_line: Some(
+                "claude.exe --output-format stream-json --input-format stream-json".into(),
+            ),
+            creation_date_ms: None,
+        };
+        assert!(is_desktop_code_session(&process));
+        assert!(!is_interactive_cli(&process));
     }
 }

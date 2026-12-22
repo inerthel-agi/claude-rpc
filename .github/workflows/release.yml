@@ -15,6 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The updater reads the version from the tag: it must be the one the app was built with.
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $TAG does not match the version in src-tauri/Cargo.toml (v$VERSION)"
+            exit 1
+          fi
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -71,37 +83,45 @@ jobs:
           path: release-artifacts
 
       - name: Generate updater manifest (latest.json)
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           NSIS_DIR="release-artifacts/src-tauri/target/release/bundle/nsis"
           SETUP=$(ls "$NSIS_DIR"/Claude\ RPC_*_x64-setup.exe)
-          SIG=$(cat "$NSIS_DIR"/Claude\ RPC_*_x64-setup.exe.sig)
-          VERSION="${GITHUB_REF_NAME#v}"
+          # One base64 line; a stray carriage return would invalidate it.
+          SIG=$(cat "$NSIS_DIR"/Claude\ RPC_*_x64-setup.exe.sig | tr -d '\r\n')
+          VERSION="${TAG#v}"
           SETUP_NAME=$(basename "$SETUP")
           # GitHub rewrites spaces in asset filenames to dots in the download URL.
           URL_NAME="${SETUP_NAME// /.}"
-          ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${URL_NAME}"
+          ASSET_URL="https://github.com/${REPO}/releases/download/${TAG}/${URL_NAME}"
           PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          cat > release-artifacts/latest.json <<EOF
-          {
-            "version": "${VERSION}",
-            "notes": "See the release notes on GitHub.",
-            "pub_date": "${PUB_DATE}",
-            "platforms": {
-              "windows-x86_64": {
-                "signature": "${SIG}",
-                "url": "${ASSET_URL}"
-              }
-            }
-          }
-          EOF
+          # jq escapes the values, so a stray character in the signature cannot break the JSON.
+          jq -n \
+            --arg version "$VERSION" \
+            --arg pub_date "$PUB_DATE" \
+            --arg signature "$SIG" \
+            --arg url "$ASSET_URL" \
+            '{
+              version: $version,
+              notes: "See the release notes on GitHub.",
+              pub_date: $pub_date,
+              platforms: { "windows-x86_64": { signature: $signature, url: $url } }
+            }' > release-artifacts/latest.json
           cat release-artifacts/latest.json
 
       - name: Publish GitHub release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          # A suffixed tag (v4.2.0-rc.1) is a pre-release: GitHub never marks it as "latest",
+          # so the updater, which reads the latest release, keeps serving the stable version.
+          PRERELEASE=()
+          case "$TAG" in *-*) PRERELEASE=(--prerelease) ;; esac
+          gh release create "$TAG" "${PRERELEASE[@]}" \
             release-artifacts/bin/claude-rpc.exe \
             release-artifacts/src-tauri/target/release/bundle/nsis/Claude\ RPC_*_x64-setup.exe \
             release-artifacts/src-tauri/target/release/bundle/nsis/Claude\ RPC_*_x64-setup.exe.sig \

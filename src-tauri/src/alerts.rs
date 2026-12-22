@@ -2,6 +2,7 @@
 // status.txt by the status watcher in main.rs.
 
 use serde_json::Value;
+use std::collections::HashMap;
 
 use crate::config::ClaudeConfig;
 
@@ -12,53 +13,62 @@ pub(crate) enum Alert {
     Reset,
 }
 
-// Remembers which threshold was already announced for the current window of
-// the followed limit, so each notification fires once per window.
+// The threshold (0, 80 or 95) a reading has reached.
+fn threshold(percent: u8) -> u8 {
+    match percent {
+        95.. => 95,
+        80.. => 80,
+        _ => 0,
+    }
+}
+
+// Per limit: the threshold already announced for its current window, and the
+// last reading. Each limit keeps its own track, so a limit that is missing for
+// a moment (or another one followed) does not reset the others.
 #[derive(Debug, Default)]
-pub(crate) struct AlertState {
-    label: String,
+struct Track {
     announced: u8,
     last_percent: Option<u8>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct AlertState {
+    tracks: HashMap<String, Track>,
+}
+
 impl AlertState {
     pub(crate) fn update(&mut self, label: &str, percent: u8, config: &ClaudeConfig) -> Vec<Alert> {
-        // First reading after the app starts (login, restart after an update),
-        // or another limit is followed (plan change): note the thresholds
-        // already passed without notifying them again.
-        if self.last_percent.is_none() || self.label != label {
-            self.label = label.to_string();
-            self.announced = match percent {
-                95.. => 95,
-                80.. => 80,
-                _ => 0,
-            };
-            self.last_percent = Some(percent);
+        let track = self.tracks.entry(label.to_string()).or_default();
+        let Some(last) = track.last_percent.replace(percent) else {
+            // First reading after the app starts (login, restart after an update),
+            // or a limit first followed: the thresholds already passed are noted
+            // without a notice.
+            track.announced = threshold(percent);
             return Vec::new();
+        };
+        // A drop of 15 points or more after real use means the window reset. The
+        // reset is the only notice of this reading: thresholds the new reading
+        // is already above are noted, not announced.
+        if last >= 20 && percent.saturating_add(15) <= last {
+            track.announced = threshold(percent);
+            return if config.alert_reset {
+                vec![Alert::Reset]
+            } else {
+                Vec::new()
+            };
         }
-        let mut alerts = Vec::new();
-        // A drop of 15 points or more after real use means the window reset.
-        if let Some(last) = self.last_percent {
-            if last >= 20 && percent.saturating_add(15) <= last {
-                if config.alert_reset {
-                    alerts.push(Alert::Reset);
-                }
-                self.announced = 0;
-            }
-        }
-        if percent >= 95 && self.announced < 95 {
-            if config.alert_95 {
-                alerts.push(Alert::Above95);
-            }
-            self.announced = 95;
-        } else if percent >= 80 && self.announced < 80 {
-            if config.alert_80 {
-                alerts.push(Alert::Above80);
-            }
-            self.announced = 80;
-        }
-        self.last_percent = Some(percent);
-        alerts
+        // One notice per reading: the highest enabled threshold newly reached.
+        // A threshold whose alert is off is noted, so a jump past it does not
+        // announce it later.
+        let alert = [
+            (95, config.alert_95, Alert::Above95),
+            (80, config.alert_80, Alert::Above80),
+        ]
+        .into_iter()
+        .find(|(level, enabled, _)| *enabled && track.announced < *level && percent >= *level)
+        .map(|(_, _, alert)| alert);
+        track.announced = track.announced.max(threshold(percent));
+        alert.into_iter().collect()
     }
 }
 
@@ -223,6 +233,60 @@ mod tests {
         assert!(state.update("5h", 85, &config).is_empty());
         assert!(state.update("5h", 86, &config).is_empty());
         assert_eq!(state.update("5h", 96, &config), [Alert::Above95]);
+    }
+
+    /// Notices per reading: (label, percent) readings, with the alert switches.
+    #[test]
+    fn notices_follow_the_state_table() {
+        fn run(
+            readings: &[(&str, u8)],
+            alert_80: bool,
+            alert_95: bool,
+            alert_reset: bool,
+        ) -> Vec<Vec<Alert>> {
+            let config = ClaudeConfig {
+                alert_80,
+                alert_95,
+                alert_reset,
+                ..ClaudeConfig::default()
+            };
+            let mut state = AlertState::default();
+            readings
+                .iter()
+                .map(|(label, percent)| state.update(label, *percent, &config))
+                .collect()
+        }
+        // 50 -> 96 with only the 80 % alert on: that notice is not lost.
+        assert_eq!(
+            run(&[("5h", 50), ("5h", 96)], true, false, true)[1],
+            [Alert::Above80]
+        );
+        // Both on: one notice, the highest one.
+        assert_eq!(
+            run(&[("5h", 50), ("5h", 96)], true, true, true)[1],
+            [Alert::Above95]
+        );
+        assert_eq!(
+            run(&[("5h", 50), ("5h", 96)], false, true, true)[1],
+            [Alert::Above95]
+        );
+        assert!(run(&[("5h", 50), ("5h", 96)], false, false, true)[1].is_empty());
+        // 85 was already above 80 when followed: 96 adds nothing with 95 off.
+        assert!(run(&[("5h", 85), ("5h", 96)], true, false, true)[1].is_empty());
+        // 100 -> 85 is a reset: its notice only, 85 counts as already above 80.
+        let reset = run(&[("5h", 100), ("5h", 85), ("5h", 96)], true, true, true);
+        assert_eq!(reset[1], [Alert::Reset]);
+        assert_eq!(reset[2], [Alert::Above95]);
+        assert!(run(&[("5h", 100), ("5h", 85)], true, true, false)[1].is_empty());
+        // A limit missing for one reading (the "All" weekly one) leaves the 5-hour track alone.
+        let missing = run(
+            &[("5h", 85), ("All", 10), ("5h", 86), ("5h", 96)],
+            true,
+            true,
+            true,
+        );
+        assert!(missing[2].is_empty());
+        assert_eq!(missing[3], [Alert::Above95]);
     }
 
     #[test]

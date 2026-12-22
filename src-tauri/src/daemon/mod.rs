@@ -19,7 +19,7 @@ use session::*;
 use status::*;
 pub(crate) use usage::*;
 use util::*;
-pub(crate) use util::{app_dir, now_ms};
+pub(crate) use util::{app_dir, now_ms, take_utf16};
 
 use crate::config::{load_config, normalize_mode, ClaudeConfig};
 use serde_json::{json, Value};
@@ -42,9 +42,7 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM},
         System::{
-            Com::{
-                CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-            },
+            Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
@@ -96,6 +94,8 @@ struct DetectionResult {
     // Working directory of the active Claude Code session (private projects,
     // the {project} template variable).
     project_dir: Option<String>,
+    // That folder may not be the one in use: the private filter hides instead.
+    project_dir_stale: bool,
     // Every recently active session folder: a private one hides the activity
     // even when another session's log is the latest.
     recent_project_dirs: Vec<String>,
@@ -125,6 +125,7 @@ impl Default for DetectionResult {
             provider: "Unknown".into(),
             plan: None,
             project_dir: None,
+            project_dir_stale: false,
             recent_project_dirs: Vec::new(),
             session_title: None,
             git_branch: None,
@@ -157,6 +158,8 @@ struct SessionInfo {
     started_at_ms: Option<u64>,
     model: Option<String>,
     cwd: Option<String>,
+    // `cwd` is not from a recent session, or a recent one has an unreadable folder.
+    cwd_stale: bool,
     title: Option<String>,
     branch: Option<String>,
     // Session effort from the log tail (model::session_effort), and whether that
@@ -619,7 +622,8 @@ fn detect(machine: &mut StateMachine, limit_visibility: LimitVisibility) -> Dete
         None
     };
     let desktop_model = if client == ClientType::Desktop {
-        detect_desktop_model(&desktop, session.as_ref())
+        let session_model = resolve_session_model(machine, session.as_ref());
+        detect_desktop_model(&desktop, session.as_ref(), session_model)
     } else {
         None
     };
@@ -638,6 +642,7 @@ fn detect(machine: &mut StateMachine, limit_visibility: LimitVisibility) -> Dete
         plan,
         provider,
         project_dir: session.as_ref().and_then(|session| session.cwd.clone()),
+        project_dir_stale: session.as_ref().is_some_and(|session| session.cwd_stale),
         recent_project_dirs: session
             .as_ref()
             .map(|session| session.recent_cwds.clone())
@@ -727,11 +732,16 @@ fn cached_desktop_info(machine: &mut StateMachine, process_ids: &[u32]) -> Deskt
         }
     }
     let start = std::time::Instant::now();
-    let info = read_desktop_info(process_ids, None);
+    let mut info = read_desktop_info(process_ids, None);
     let ttl = desktop_ui_ttl(start.elapsed().as_millis() as u64);
     // Stamp after the read: a slow UI Automation walk (long chat, busy Claude
     // window) must not leave the cache already expired and rescan every tick.
-    machine.desktop_cache = Some((now_ms(), ttl, process_ids.to_vec(), info.clone()));
+    let scanned_at = now_ms();
+    // The limits keep the time they were read, to compare with OAuth's.
+    for entry in &mut info.limits {
+        entry.updated_at_ms = scanned_at;
+    }
+    machine.desktop_cache = Some((scanned_at, ttl, process_ids.to_vec(), info.clone()));
     info
 }
 
@@ -833,7 +843,11 @@ pub(crate) fn diagnostic_report() -> String {
         ));
         lines.push(format!(
             "Desktop model shown: {:?}",
-            detect_desktop_model(&info, session.as_ref())
+            detect_desktop_model(
+                &info,
+                session.as_ref(),
+                session.as_ref().and_then(|session| session.model.clone()),
+            )
         ));
         lines.extend(format_scan_debug(&scan));
     }

@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::RECT,
+    System::Com::CoIncrementMTAUsage,
+    UI::WindowsAndMessaging::{GetWindowRect, GetWindowTextLengthW, IsIconic},
+};
+
 // What the Desktop UI walk saw, for the diagnostic report only.
 #[derive(Debug, Default)]
 pub(super) struct DesktopScanDebug {
@@ -157,14 +164,12 @@ pub(super) fn read_desktop_info(
 }
 
 pub(super) fn read_desktop_config_info() -> DesktopInfo {
-    let path = roaming_app_data()
-        .join("Claude")
-        .join("claude_desktop_config.json");
-    let raw = match fs::read_to_string(path) {
+    let raw = match fs::read_to_string(desktop_config_path()) {
         Ok(raw) => raw,
         Err(_) => return DesktopInfo::default(),
     };
-    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let value: Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
     let raw_mode = value
         .get("preferences")
         .and_then(|prefs| prefs.get("sidebarMode"))
@@ -173,6 +178,42 @@ pub(super) fn read_desktop_config_info() -> DesktopInfo {
         mode: raw_mode.and_then(map_desktop_mode),
         ..DesktopInfo::default()
     }
+}
+
+const DESKTOP_CONFIG_FILE: &str = "claude_desktop_config.json";
+
+// The installer build keeps the config in %APPDATA%\Claude; the Store (MSIX) build
+// in its package's roaming folder. The package folder is only listed when the
+// classic file is missing, since this runs on the detection timer.
+pub(super) fn desktop_config_path() -> PathBuf {
+    let classic = roaming_app_data().join("Claude").join(DESKTOP_CONFIG_FILE);
+    if classic.is_file() {
+        return classic;
+    }
+    msix_desktop_config().unwrap_or(classic)
+}
+
+#[cfg(windows)]
+fn msix_desktop_config() -> Option<PathBuf> {
+    let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Packages");
+    fs::read_dir(packages)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("Claude_"))
+        .map(|entry| {
+            entry
+                .path()
+                .join("LocalCache")
+                .join("Roaming")
+                .join("Claude")
+                .join(DESKTOP_CONFIG_FILE)
+        })
+        .find(|path| path.is_file())
+}
+
+#[cfg(not(windows))]
+fn msix_desktop_config() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(windows)]
@@ -187,25 +228,26 @@ pub(super) fn read_desktop_ui_info(
 
 #[cfg(windows)]
 thread_local! {
-    static COM_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UI_AUTOMATION: std::cell::RefCell<Option<IUIAutomation>> =
         const { std::cell::RefCell::new(None) };
 }
 
-// Setting up COM and the UI Automation object cost more than walking a small
-// Desktop tree: do it once per thread. COM stays initialized until the thread
-// ends; a failed creation is retried on the next scan.
+// UI Automation wants its clients in the multithreaded apartment. Keeping that
+// apartment alive once for the process puts every thread that owns no window in
+// it, so the scan threads have nothing to initialize, pump or undo.
+#[cfg(windows)]
+static KEEP_MTA: std::sync::Once = std::sync::Once::new();
+
+// Creating the UI Automation object costs more than walking a small Desktop
+// tree: do it once per thread. A failed creation is retried on the next scan.
 #[cfg(windows)]
 fn ui_automation() -> windows::core::Result<IUIAutomation> {
-    if !COM_INITIALIZED.get() {
-        // S_FALSE (already initialized in this mode) is a success; a changed
-        // mode is an error.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
-        COM_INITIALIZED.set(true);
-    }
     if let Some(automation) = UI_AUTOMATION.with_borrow(Option::clone) {
         return Ok(automation);
     }
+    KEEP_MTA.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }?;
     UI_AUTOMATION.set(Some(automation.clone()));
@@ -230,6 +272,7 @@ pub(super) fn find_desktop_window(process_ids: &[u32]) -> Option<HWND> {
     struct WindowSearch<'a> {
         process_ids: &'a [u32],
         hwnd: Option<HWND>,
+        area: i64,
     }
 
     unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -237,9 +280,24 @@ pub(super) fn find_desktop_window(process_ids: &[u32]) -> Option<HWND> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
 
-        if search.process_ids.contains(&pid) && IsWindowVisible(hwnd).as_bool() {
-            search.hwnd = Some(hwnd);
-            return BOOL(0);
+        // The main window is the largest visible titled one: the same process
+        // also owns untitled or small top-level windows.
+        if search.process_ids.contains(&pid)
+            && IsWindowVisible(hwnd).as_bool()
+            && GetWindowTextLengthW(hwnd) > 0
+        {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            // A minimized window has no size on screen: it is the last choice.
+            let area = if IsIconic(hwnd).as_bool() {
+                1
+            } else {
+                i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top)
+            };
+            if area > search.area {
+                search.area = area;
+                search.hwnd = Some(hwnd);
+            }
         }
 
         BOOL(1)
@@ -248,6 +306,7 @@ pub(super) fn find_desktop_window(process_ids: &[u32]) -> Option<HWND> {
     let mut search = WindowSearch {
         process_ids,
         hwnd: None,
+        area: 0,
     };
     let _ = unsafe {
         EnumWindows(
@@ -327,13 +386,17 @@ pub(super) unsafe fn read_desktop_ui_info_from_window(
         // messages, the usage popover's "Weekly · Fable" / "Max (5x)") must not
         // outrank them, so long labels are ignored as model sources.
         let explicit_model = is_button && norm.starts_with("model: ");
-        if is_button {
+        // An offscreen picker (a closed menu, another tab) is not the current one.
+        if is_button && !offscreen {
             if let Some(effort) = norm.strip_prefix("effort: ").and_then(effort_label) {
                 explicit_effort = Some(effort);
             }
         }
 
-        if let Some(candidate) = (explicit_model || name.len() <= 80)
+        // Without the composer's "Model:" button, only a bare model label may
+        // count: a conversation title that names a model is not the model.
+        let model_label = explicit_model || (name.len() <= 80 && is_pure_model_label(name));
+        if let Some(candidate) = model_label
             .then(|| parse_desktop_model_name(name))
             .flatten()
         {
@@ -456,15 +519,18 @@ pub(super) unsafe fn read_child_toggle_state(
     None
 }
 
+// `session_model` is the session's model as held by resolve_session_model, so a
+// model seen earlier still counts when the log tail no longer shows it.
 pub(super) fn detect_desktop_model(
     info: &DesktopInfo,
     session: Option<&SessionInfo>,
+    session_model: Option<String>,
 ) -> Option<String> {
     // In the Code tab the session log names the model exactly; a scraped UI
     // label only wins over it when it is the composer's "Model: ..." button
     // (the usage popover, for one, lists "Weekly · Fable ... 0%").
     if info.mode.as_deref() == Some("Code") && !info.model_explicit {
-        if let Some(model) = detect_code_model(session) {
+        if let Some(model) = session_model.or_else(|| detect_code_model(session)) {
             return format_desktop_model(&DesktopInfo {
                 model: Some(model),
                 ..info.clone()
@@ -603,6 +669,7 @@ mod tests {
             effort: None,
             effort_command_seen: false,
             recent_cwds: Vec::new(),
+            cwd_stale: false,
         };
         // A loose UI match in the Code tab loses to the session log.
         let loose = DesktopInfo {
@@ -612,7 +679,7 @@ mod tests {
             ..DesktopInfo::default()
         };
         assert_eq!(
-            detect_desktop_model(&loose, Some(&session)).as_deref(),
+            detect_desktop_model(&loose, Some(&session), session.model.clone()).as_deref(),
             Some("Claude Opus 5.5 | High")
         );
         // The composer's "Model:" button wins.
@@ -621,8 +688,28 @@ mod tests {
             ..loose.clone()
         };
         assert_eq!(
-            detect_desktop_model(&explicit, Some(&session)).as_deref(),
+            detect_desktop_model(&explicit, Some(&session), session.model.clone()).as_deref(),
             Some("Claude Fable 5.1 | High")
+        );
+        // The model held from earlier, when the log tail lost the turn, beats the
+        // fallbacks (no file is read: the model is given).
+        assert_eq!(
+            detect_desktop_model(&loose, None, Some("Claude Opus 5.5".into())).as_deref(),
+            Some("Claude Opus 5.5 | High")
+        );
+    }
+
+    #[test]
+    fn ignores_titles_that_name_a_model() {
+        // A conversation title that names a model is not a model label.
+        for label in ["Fix the opus workflow", "Opus vs Sonnet, low cost"] {
+            assert!(!is_pure_model_label(label), "{label}");
+        }
+        assert!(is_pure_model_label("Opus 5.5 Extra high"));
+        // "workflow" carries no effort.
+        assert_eq!(
+            parse_desktop_model_name("Opus 5.5 workflow").map(|candidate| candidate.effort),
+            Some(None)
         );
     }
 
