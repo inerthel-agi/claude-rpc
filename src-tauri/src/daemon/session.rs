@@ -203,13 +203,16 @@ pub(super) fn read_session_cwd(path: &Path) -> Option<String> {
     let text = text.trim_start_matches('\u{feff}');
     let cwd = |line: &str| {
         let entry = serde_json::from_str::<Value>(line).ok()?;
+        // A subagent can work in another folder than its session.
+        if is_sidechain_entry(&entry) {
+            return None;
+        }
         entry.get("cwd").and_then(Value::as_str).map(str::to_string)
     };
     text.lines().take(20).find_map(cwd).or_else(|| {
         // A long first prompt fills the head: every later entry has the folder.
         read_tail_lines(path, 256 * 1024)?
             .iter()
-            .rev()
             .find_map(|line| cwd(line))
     })
 }
@@ -451,6 +454,15 @@ bug"}),
         let path = std::env::temp_dir().join(format!("claude-rpc-cwd-{}.jsonl", now_ms()));
         let prompt = json!({"message": {"content": "x".repeat(40_000)}, "cwd": "D:/work/app"});
         fs::write(&path, format!("{{\"type\":\"mode\"}}\n{prompt}\n")).unwrap();
+        assert_eq!(read_session_cwd(&path).as_deref(), Some("D:/work/app"));
+        // Neither a subagent's folder nor a later one replaces the session's.
+        let subagent = json!({"isSidechain": true, "cwd": "D:/public"});
+        let later = json!({"cwd": "D:/elsewhere"});
+        fs::write(
+            &path,
+            format!("{subagent}\n{prompt}\n{later}\n{subagent}\n"),
+        )
+        .unwrap();
         assert_eq!(read_session_cwd(&path).as_deref(), Some("D:/work/app"));
         fs::write(&path, "{\"type\":\"mode\"}\n").unwrap();
         assert_eq!(read_session_cwd(&path), None);

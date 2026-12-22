@@ -13,6 +13,7 @@
 - **Sessions**: Claude Code started by an editor or a script is no longer counted as a terminal session when its options are quoted. The Microsoft Store version of Claude Desktop is recognised.
 - **Discord**: a broken or closed connection is reopened instead of being taken for a refused activity, and the other Discord connections are tried when the first one does not answer.
 - **Start with Windows** showed as off when the Windows user name has an accented letter.
+- **Launch Claude Code** works when its folder name contains `&`, `^` or `%`.
 - The settings window comes back when it was minimized. The tray icon is added again when Windows Explorer was not ready at sign-in; the app used to quit.
 - Settings: long rows wrap instead of being cut in French, disabled controls no longer react to the keyboard, and the 24-hour chart option is greyed out when the 5-hour session is hidden.
 - **Installer**: `/D=` is no longer ignored when an earlier install exists, and notifications show the Claude RPC picture.

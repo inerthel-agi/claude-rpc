@@ -29,7 +29,9 @@ SetCompressor /SOLID lzma
 Name "${PRODUCT}"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\${PRODUCT}"
-VIProductVersion "${VERSION}.0"
+; Windows only takes digits here: "4.2.0-rc.1" becomes "4.2.0".
+!searchparse "${VERSION}-" "" VERSION_NUMBER "-"
+VIProductVersion "${VERSION_NUMBER}.0"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "${PRODUCT} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"

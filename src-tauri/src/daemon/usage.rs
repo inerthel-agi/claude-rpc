@@ -641,18 +641,28 @@ impl std::fmt::Display for RenewError {
     }
 }
 
+// Why the renewal failed, whether the stored token was unusable or refused.
+fn renewal_error(error: &OAuthFetchError) -> Option<RenewError> {
+    match error {
+        OAuthFetchError::NoToken(_, renew) | OAuthFetchError::Unauthorized(Some(renew)) => {
+            Some(*renew)
+        }
+        _ => None,
+    }
+}
+
 // How long to wait before the next usage request after a failure.
 fn backoff_after(error: &OAuthFetchError) -> u64 {
+    // Local file trouble (locked, mid-write): retried at the poll interval,
+    // without sending a refresh token again.
+    if let Some(
+        RenewError::WriteFailed | RenewError::Read(TokenError::BadJson | TokenError::Unreadable),
+    ) = renewal_error(error)
+    {
+        return 0;
+    }
     match error {
         OAuthFetchError::RateLimited => OAUTH_USAGE_BACKOFF_MS,
-        // Local file trouble (locked, mid-write): retried at the poll interval,
-        // without sending a refresh token again.
-        OAuthFetchError::NoToken(
-            _,
-            RenewError::WriteFailed
-            | RenewError::Read(TokenError::BadJson | TokenError::Unreadable),
-        )
-        | OAuthFetchError::Unauthorized(Some(RenewError::WriteFailed)) => 0,
         OAuthFetchError::NoToken(..)
         | OAuthFetchError::Unauthorized(_)
         | OAuthFetchError::RenewedButRejected(_) => OAUTH_SIGNED_OUT_BACKOFF_MS,
@@ -665,16 +675,15 @@ fn backoff_after(error: &OAuthFetchError) -> u64 {
 // there is no usable refresh token or credentials file, or a renewed token was
 // refused as well.
 fn is_refused_renewal(error: &OAuthFetchError) -> bool {
-    matches!(
-        error,
-        OAuthFetchError::NoToken(
-            _,
-            RenewError::Status(400 | 401, _)
-                | RenewError::NoRefreshToken
-                | RenewError::Read(TokenError::NoFile | TokenError::NoEntry),
-        ) | OAuthFetchError::Unauthorized(Some(RenewError::Status(400 | 401, _)))
-            | OAuthFetchError::RenewedButRejected(_)
-    )
+    matches!(error, OAuthFetchError::RenewedButRejected(_))
+        || matches!(
+            renewal_error(error),
+            Some(
+                RenewError::Status(400 | 401, _)
+                    | RenewError::NoRefreshToken
+                    | RenewError::Read(TokenError::NoFile | TokenError::NoEntry)
+            )
+        )
 }
 
 // A missing file seen at both times counts as unchanged.
@@ -1368,6 +1377,7 @@ mod tests {
             no_token(RenewError::Read(TokenError::NoFile)),
             unauthorized(status(400)),
             unauthorized(status(401)),
+            unauthorized(RenewError::NoRefreshToken),
             OAuthFetchError::RenewedButRejected(Some(7)),
         ] {
             assert!(is_refused_renewal(&refused), "{refused:?}");
@@ -1382,6 +1392,7 @@ mod tests {
             no_token(RenewError::Read(TokenError::Unreadable)),
             no_token(RenewError::WriteFailed),
             unauthorized(RenewError::WriteFailed),
+            unauthorized(RenewError::Read(TokenError::Unreadable)),
             unauthorized(status(500)),
             OAuthFetchError::Unauthorized(None),
             OAuthFetchError::RateLimited,
